@@ -11,13 +11,22 @@ except ImportError:  # QGIS 3.44 to 4.0
     from processing.gui.AlgorithmDialog import AlgorithmDialog
 
 
+def parameter_wrapper(dialog, name):
+    """The widget wrapper of the parameter called name in the dialog."""
+    panel = dialog.mainWidget()
+    # QGIS 4.4 moved the parameters panel to C++, where wrappers() is a method
+    # returning a list and wrapper() finds a wrapper by its parameter name
+    if hasattr(panel, "wrapper"):
+        return panel.wrapper(name)
+    return panel.wrappers[name]  # QGIS 3.44 to 4.2
+
+
 class MOELoaderDialog(AlgorithmDialog):
     def __init__(self, alg, parent=None):
         super().__init__(alg, parent=parent)
         self._dataset_mapping = alg._dataset_mapping
-        wrappers = self.mainWidget().wrappers
-        self._dataset = wrappers[alg.CATEGORY]
-        self._prefecture = wrappers[alg.PREFECTURE]
+        self._dataset = parameter_wrapper(self, alg.CATEGORY)
+        self._prefecture = parameter_wrapper(self, alg.PREFECTURE)
 
         self._dataset.widgetValueHasChanged.connect(self._update_prefecture)
         self._update_prefecture()

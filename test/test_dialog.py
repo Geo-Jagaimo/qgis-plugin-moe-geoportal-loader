@@ -12,6 +12,14 @@ from data_loader.settings_datasets import DATASETS
 DATASET_KEYS = list(DATASETS)
 
 
+def _wrapper(dialog, name):
+    # Imported only here: the dialog needs the Processing plugin on the path,
+    # which setUpClass() adds
+    from data_loader.dialog import parameter_wrapper
+
+    return parameter_wrapper(dialog, name)
+
+
 class TestPrefectureFollowsDataset(unittest.TestCase):
     """The prefecture is enabled only for the datasets published per prefecture."""
 
@@ -25,9 +33,8 @@ class TestPrefectureFollowsDataset(unittest.TestCase):
 
     def setUp(self):
         self.dialog = MOELoaderAlgorithm().create().createCustomParametersWidget()
-        wrappers = self.dialog.mainWidget().wrappers
-        self.dataset = wrappers["CATEGORY"]
-        self.prefecture = wrappers["PREFECTURE"]
+        self.dataset = _wrapper(self.dialog, "CATEGORY")
+        self.prefecture = _wrapper(self.dialog, "PREFECTURE")
 
     def _select(self, wrapper, value):
         combo = wrapper.wrappedWidget()
@@ -46,7 +53,7 @@ class TestPrefectureFollowsDataset(unittest.TestCase):
         datasets = {key: DATASETS[key] for key in ("anaguma", "vg_50000")}
         with patch("data_loader.algorithm.DATASETS", datasets):
             dialog = MOELoaderAlgorithm().create().createCustomParametersWidget()
-        prefecture = dialog.mainWidget().wrappers["PREFECTURE"]
+        prefecture = _wrapper(dialog, "PREFECTURE")
         self.assertFalse(prefecture.wrappedWidget().isEnabled())
         self.assertFalse(prefecture.wrappedLabel().isEnabled())
 

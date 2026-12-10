@@ -789,9 +789,9 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
                 "Datasets: the 1/50,000 vegetation maps by prefecture, the 2024 "
                 "vegetation maps by block, the vegetation overview map of the "
                 "Northern Territories, the distribution maps of badgers, foxes "
-                "and raccoon dogs, the national distribution meshes of bears, "
-                "the coral maps of the 4th and 5th surveys and the seagrass and "
-                "seaweed bed maps of the 4th and 5th surveys."
+                "and raccoon dogs, the national distribution meshes of bears and "
+                "sika deer, the coral maps of the 4th and 5th surveys and the "
+                "seagrass and seaweed bed maps of the 4th and 5th surveys."
             ),
             self.tr(
                 "The features are saved to the output with their style. If you "

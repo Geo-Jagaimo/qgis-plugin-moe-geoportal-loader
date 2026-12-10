@@ -26,6 +26,12 @@ PUBLISHED_IDS = [
     "NtVeg2024",
     "mo4_v2",
     "mo5_v5",
+    "bear1993_10k",
+    "bear2002_10k",
+    "bear2004_5k",
+    "bear2019_5k",
+    "kiso2nd_deer5km",
+    "kiso6th_deer5km",
 ]
 
 

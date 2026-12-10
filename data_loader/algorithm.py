@@ -190,14 +190,18 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
         )
 
         self._add_parameter(
+            # Unused for ArcGIS Feature Service layers, so optional;
+            # createByDefault keeps a temporary layer as the default in the dialog
             QgsProcessingParameterFeatureSink(
                 self.OUTPUT,
                 self.tr("Output layer"),
-                createByDefault=False,
+                optional=True,
+                createByDefault=True,
             ),
             self.tr(
                 "Where to save the features. GeoPackage stores the style in the "
-                "table, other formats in a QML file next to the output."
+                "table, other formats in a QML file next to the output. Not "
+                "needed when adding the data as an ArcGIS Feature Service layer."
             ),
         )
 
@@ -218,6 +222,14 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
             self._selection(parameters, context)
         except QgsProcessingException as e:
             return False, str(e)
+
+        add_as_arcgis_layer = self.parameterAsBool(
+            parameters, self.ADD_AS_ARCGIS_LAYER, context
+        )
+        if not add_as_arcgis_layer and not parameters.get(self.OUTPUT):
+            return False, self.tr(
+                "Please specify the save location for the output layer."
+            )
 
         if parameters.get(self.EXTENT) not in (None, ""):
             extent = self.parameterAsExtent(parameters, self.EXTENT, context)

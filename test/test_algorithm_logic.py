@@ -435,6 +435,28 @@ class TestCheckParameterValues(_InitializedAlgorithmTestCase):
         ok, message = self._check(CATEGORY=ANAGUMA, PREFECTURE=None)
         self.assertTrue(ok, message)
 
+    def test_arcgis_layer_needs_no_output(self):
+        parameters = {"CATEGORY": ANAGUMA, "ADD_AS_ARCGIS_LAYER": True}
+        ok, message = self.alg.checkParameterValues(parameters, self.context)
+        self.assertTrue(ok, message)
+
+    def test_saving_needs_an_output(self):
+        expected = self.alg.tr("Please specify the save location for the output layer.")
+        for output in ({}, {"OUTPUT": None}, {"OUTPUT": ""}):
+            for mode in ({}, {"ADD_AS_ARCGIS_LAYER": False}):
+                parameters = {"CATEGORY": ANAGUMA, **output, **mode}
+                with self.subTest(parameters=parameters):
+                    ok, message = self.alg.checkParameterValues(
+                        parameters, self.context
+                    )
+                    self.assertFalse(ok)
+                    self.assertEqual(message, expected)
+
+    def test_output_is_optional_but_created_by_default(self):
+        definition = self.alg.parameterDefinition("OUTPUT")
+        self.assertTrue(definition.flags() & Qgis.ProcessingParameterFlag.Optional)
+        self.assertTrue(definition.createByDefault())
+
     def test_unknown_dataset_id_lists_the_ids(self):
         ok, message = self._check(DATASET="no_such_dataset")
         self.assertFalse(ok)

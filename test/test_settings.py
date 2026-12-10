@@ -5,6 +5,29 @@ import unittest
 from data_loader.settings_datasets import DATASETS
 from data_loader.settings_prefecture import PREFECTURE_NAMES_EN, PREFECTURES
 
+# Every dataset published so far, in order: add new ones at the end
+PUBLISHED_IDS = [
+    "vg_50000",
+    "veg2024bk1",
+    "veg2024bk2",
+    "veg2024bk3",
+    "veg2024bk4",
+    "veg2024bk5",
+    "veg2024bk6",
+    "veg2024bk7",
+    "veg2024bk8",
+    "anaguma",
+    "kitune",
+    "tanuki",
+    "kiso2nd_bear5k",
+    "so4",
+    "sa4",
+    "sb5",
+    "NtVeg2024",
+    "mo4_v2",
+    "mo5_v5",
+]
+
 
 class TestDatasets(unittest.TestCase):
     """Test DATASETS structure and consistency"""
@@ -121,6 +144,11 @@ class TestDatasets(unittest.TestCase):
                         unexpected,
                         f"{dataset_key}: URL contains unexpected placeholders: {unexpected}",
                     )
+
+    def test_published_ids_keep_their_order(self):
+        """CATEGORY selects by position and DATASET by key: saved models and
+        scripts must keep loading the same datasets"""
+        self.assertEqual(list(DATASETS)[: len(PUBLISHED_IDS)], PUBLISHED_IDS)
 
     def test_dataset_style_files_exist(self):
         """Verify that the style file of each dataset is bundled"""

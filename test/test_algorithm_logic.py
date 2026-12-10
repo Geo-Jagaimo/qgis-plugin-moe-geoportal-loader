@@ -390,49 +390,148 @@ class TestResolveLayerUrlAndMeta(unittest.TestCase):
             self.feedback.pushWarning.assert_called_once()
 
 
-class TestCheckParameterValues(unittest.TestCase):
-    """Tests for MOELoaderAlgorithm.checkParameterValues"""
+ANAGUMA = list(DATASETS).index("anaguma")
+VG_50000 = list(DATASETS).index("vg_50000")
+
+
+class _InitializedAlgorithmTestCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        start_app()
 
     def setUp(self):
         self.alg = MOELoaderAlgorithm()
-        self.context = MagicMock()
-        # Manually set up _dataset_mapping to avoid calling initAlgorithm
-        self.alg._dataset_mapping = [
-            ("vg_50000", True),  # index 0: prefecture-aware
-            ("coral_survey", False),  # index 1: no prefecture
-        ]
+        self.alg.initAlgorithm()
+        self.context = QgsProcessingContext()
 
-    def test_prefecture_required_but_missing_none(self):
-        parameters = {"CATEGORY": 0, "PREFECTURE": None}
-        with patch.object(self.alg, "parameterAsEnum", return_value=0):
-            ok, msg = self.alg.checkParameterValues(parameters, self.context)
-            self.assertFalse(ok)
 
-    def test_prefecture_required_but_missing_empty(self):
-        parameters = {"CATEGORY": 0, "PREFECTURE": ""}
-        with patch.object(self.alg, "parameterAsEnum", return_value=0):
-            ok, msg = self.alg.checkParameterValues(parameters, self.context)
-            self.assertFalse(ok)
+class TestCheckParameterValues(_InitializedAlgorithmTestCase):
+    """Invalid selections must stop the algorithm before it runs, with the
+    reason, which callers such as Mapsuke then get."""
+
+    def _check(self, **parameters):
+        parameters = {"OUTPUT": "TEMPORARY_OUTPUT", **parameters}
+        return self.alg.checkParameterValues(parameters, self.context)
+
+    def test_prefecture_required_but_missing(self):
+        for value in (None, ""):
+            with self.subTest(value=value):
+                ok, message = self._check(CATEGORY=VG_50000, PREFECTURE=value)
+                self.assertFalse(ok)
+                self.assertEqual(message, self.alg.tr("Please select a prefecture."))
 
     def test_prefecture_required_and_provided(self):
-        parameters = {"CATEGORY": 0, "PREFECTURE": 0}
-        with patch.object(self.alg, "parameterAsEnum", return_value=0):
-            with patch(
-                "qgis.core.QgsProcessingAlgorithm.checkParameterValues",
-                return_value=(True, ""),
-            ):
-                ok, msg = self.alg.checkParameterValues(parameters, self.context)
-                self.assertTrue(ok)
+        for parameters in ({"PREFECTURE": 0}, {"PREFECTURE_CODE": "13"}):
+            with self.subTest(parameters=parameters):
+                ok, message = self._check(CATEGORY=VG_50000, **parameters)
+                self.assertTrue(ok, message)
 
     def test_no_prefecture_required(self):
-        parameters = {"CATEGORY": 1, "PREFECTURE": None}
-        with patch.object(self.alg, "parameterAsEnum", return_value=1):
-            with patch(
-                "qgis.core.QgsProcessingAlgorithm.checkParameterValues",
-                return_value=(True, ""),
-            ):
-                ok, msg = self.alg.checkParameterValues(parameters, self.context)
-                self.assertTrue(ok)
+        ok, message = self._check(CATEGORY=ANAGUMA, PREFECTURE=None)
+        self.assertTrue(ok, message)
+
+    def test_unknown_dataset_id_lists_the_ids(self):
+        ok, message = self._check(DATASET="no_such_dataset")
+        self.assertFalse(ok)
+        self.assertIn("no_such_dataset", message)
+        for key in DATASETS:
+            self.assertIn(key, message)
+
+    def test_unknown_prefecture_code_lists_the_codes(self):
+        ok, message = self._check(DATASET="vg_50000", PREFECTURE_CODE="48")
+        self.assertFalse(ok)
+        self.assertIn("48", message)
+        for code, name in PREFECTURES.items():
+            self.assertIn(f"{code} ({name})", message)
+
+
+class TestSelection(_InitializedAlgorithmTestCase):
+    """DATASET and PREFECTURE_CODE select by ID and JIS code and take
+    precedence over CATEGORY and PREFECTURE, which take positions."""
+
+    def _select(self, **parameters):
+        return self.alg._selection(parameters, self.context)
+
+    def test_positions_work_as_before(self):
+        self.assertEqual(self._select(CATEGORY=ANAGUMA), ("anaguma", None))
+        # Positions start at 0: 12 is Tokyo and 13 Kanagawa
+        self.assertEqual(
+            self._select(CATEGORY=VG_50000, PREFECTURE=12), ("vg_50000", "13")
+        )
+        self.assertEqual(
+            self._select(CATEGORY=VG_50000, PREFECTURE=13), ("vg_50000", "14")
+        )
+
+    def test_id_and_code_take_precedence(self):
+        self.assertEqual(
+            self._select(CATEGORY=VG_50000, DATASET="anaguma"), ("anaguma", None)
+        )
+        self.assertEqual(
+            self._select(
+                CATEGORY=ANAGUMA, DATASET="vg_50000", PREFECTURE=0, PREFECTURE_CODE="13"
+            ),
+            ("vg_50000", "13"),
+        )
+
+    def test_empty_values_fall_back_to_positions(self):
+        for empty in (None, ""):
+            with self.subTest(empty=empty):
+                self.assertEqual(
+                    self._select(
+                        CATEGORY=VG_50000,
+                        DATASET=empty,
+                        PREFECTURE=12,
+                        PREFECTURE_CODE=empty,
+                    ),
+                    ("vg_50000", "13"),
+                )
+
+    def test_leading_zero_may_be_omitted(self):
+        for value in ("1", 1, " 01 "):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    self._select(DATASET="vg_50000", PREFECTURE_CODE=value),
+                    ("vg_50000", "01"),
+                )
+
+    def test_prefecture_is_ignored_for_national_datasets(self):
+        self.assertEqual(
+            self._select(DATASET="anaguma", PREFECTURE=12, PREFECTURE_CODE="99"),
+            ("anaguma", None),
+        )
+
+    def test_invalid_values(self):
+        for parameters in (
+            {"DATASET": "Anaguma"},
+            {"DATASET": "vg_50000", "PREFECTURE_CODE": "00"},
+            {"DATASET": "vg_50000", "PREFECTURE_CODE": "48"},
+            {"DATASET": "vg_50000", "PREFECTURE_CODE": "131"},
+            {"DATASET": "vg_50000", "PREFECTURE_CODE": "-1"},
+            {"DATASET": "vg_50000", "PREFECTURE_CODE": "tokyo"},
+        ):
+            with self.subTest(parameters=parameters):
+                with self.assertRaises(QgsProcessingException):
+                    self._select(**parameters)
+
+    def test_new_parameters_are_advanced(self):
+        names = [definition.name() for definition in self.alg.parameterDefinitions()]
+        self.assertEqual(names[names.index("CATEGORY") + 1], "DATASET")
+        self.assertEqual(names[names.index("PREFECTURE") + 1], "PREFECTURE_CODE")
+        for name in ("DATASET", "PREFECTURE_CODE"):
+            with self.subTest(parameter=name):
+                flags = self.alg.parameterDefinition(name).flags()
+                self.assertTrue(flags & Qgis.ProcessingParameterFlag.Advanced)
+                self.assertTrue(flags & Qgis.ProcessingParameterFlag.Optional)
+        for name in ("CATEGORY", "PREFECTURE"):
+            with self.subTest(parameter=name):
+                flags = self.alg.parameterDefinition(name).flags()
+                self.assertFalse(flags & Qgis.ProcessingParameterFlag.Advanced)
+
+    def test_help_of_the_dataset_id_lists_every_dataset(self):
+        help_text = self.alg.parameterDefinition("DATASET").help()
+        for key, dataset in DATASETS.items():
+            self.assertIn(f"{key} ({dataset['name']})", help_text)
 
 
 class TestExtentParameter(unittest.TestCase):
@@ -939,6 +1038,41 @@ class TestFailures(_MockedServiceTestCase):
 
         with self.assertRaises(QgsProcessingException):
             self._save_to_file({"CRS": "EPSG:6691", "OUTPUT": "TEMPORARY_OUTPUT"})
+
+
+class TestServiceUrl(_MockedServiceTestCase):
+    """The service and the layer name follow the selected dataset and prefecture."""
+
+    TOKYO = (
+        "https://svr-moej.gisservice.jp/arcgis/rest/services/Hosted/"
+        "veg50000_13tokyo/FeatureServer"
+    )
+
+    def _run(self, **parameters):
+        parameters = {"OUTPUT": "TEMPORARY_OUTPUT", **parameters}
+        return self.alg.processAlgorithm(parameters, self.context, self.feedback)
+
+    def _requested_url(self):
+        return self.alg._resolve_layer_url_and_meta.call_args[0][0]
+
+    def test_by_prefecture_code(self):
+        self._run(DATASET="vg_50000", PREFECTURE_CODE="13")
+        self.assertEqual(self._requested_url(), self.TOKYO)
+
+    def test_by_positions(self):
+        self._run(CATEGORY=VG_50000, PREFECTURE=12)
+        self.assertEqual(self._requested_url(), self.TOKYO)
+
+    def test_by_dataset_id(self):
+        self._run(CATEGORY=VG_50000, DATASET="anaguma")
+        self.assertEqual(self._requested_url(), DATASETS["anaguma"]["url"])
+
+    def test_layer_name_has_the_prefecture(self):
+        results = self._run(
+            DATASET="vg_50000", PREFECTURE_CODE="1", ADD_AS_ARCGIS_LAYER=True
+        )
+        details = self.context.layerToLoadOnCompletionDetails(results["OUTPUT"])
+        self.assertEqual(details.name, "北海道_現存植生図（1/50,000）")
 
 
 class TestLayerLoading(_MockedServiceTestCase):

@@ -21,6 +21,7 @@ from qgis.core import (
     QgsProcessingParameterEnum,
     QgsProcessingParameterExtent,
     QgsProcessingParameterFeatureSink,
+    QgsProcessingParameterString,
     QgsProcessingUtils,
     QgsVectorLayer,
 )
@@ -30,6 +31,19 @@ from .feature_downloader import FeatureDownloader, envelope
 from .network import get_json
 from .settings_datasets import DATASETS
 from .settings_prefecture import PREFECTURE_NAMES_EN, PREFECTURES
+
+
+def _dataset_list():
+    return ", ".join(f"{key} ({dataset['name']})" for key, dataset in DATASETS.items())
+
+
+def _prefecture_list():
+    return ", ".join(f"{code} ({name})" for code, name in PREFECTURES.items())
+
+
+def _advanced(definition):
+    definition.setFlags(definition.flags() | Qgis.ProcessingParameterFlag.Advanced)
+    return definition
 
 
 class _StylePostProcessor(QgsProcessingLayerPostProcessorInterface):
@@ -55,6 +69,7 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
     DATASET = "DATASET"
     CATEGORY = "CATEGORY"
     PREFECTURE = "PREFECTURE"
+    PREFECTURE_CODE = "PREFECTURE_CODE"
     EXTENT = "EXTENT"
     CRS = "CRS"
     ADD_AS_ARCGIS_LAYER = "ADD_AS_ARCGIS_LAYER"
@@ -83,6 +98,21 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
             )
         )
 
+        # CATEGORY and PREFECTURE take positions in their lists, which code
+        # easily mistakes for IDs and JIS codes
+        dataset_id = _advanced(
+            QgsProcessingParameterString(
+                self.DATASET, self.tr("Dataset ID"), optional=True
+            )
+        )
+        dataset_id.setHelp(
+            self.tr(
+                "Selects the dataset by its ID instead of its position in "
+                "Dataset. The IDs are: {ids}"
+            ).format(ids=_dataset_list())
+        )
+        self.addParameter(dataset_id)
+
         prefecture_names = list(PREFECTURES.values())
         self.addParameter(
             QgsProcessingParameterEnum(
@@ -93,6 +123,20 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
                 defaultValue=None,
             )
         )
+
+        prefecture_code = _advanced(
+            QgsProcessingParameterString(
+                self.PREFECTURE_CODE, self.tr("Prefecture code (JIS)"), optional=True
+            )
+        )
+        prefecture_code.setHelp(
+            self.tr(
+                "Selects the prefecture by its JIS code instead of its position "
+                "in Prefectures: from 01 (Hokkaido) to 47 (Okinawa), and 13 for "
+                "Tokyo."
+            )
+        )
+        self.addParameter(prefecture_code)
 
         self.addParameter(
             QgsProcessingParameterExtent(
@@ -134,13 +178,10 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
         self.addOutput(QgsProcessingOutputFile(self.STYLE, self.tr("Style file")))
 
     def checkParameterValues(self, parameters, context):
-        dataset_idx = self.parameterAsEnum(parameters, self.CATEGORY, context)
-        _, has_prefecture = self._dataset_mapping[dataset_idx]
-
-        if has_prefecture:
-            raw_value = parameters.get(self.PREFECTURE)
-            if raw_value is None or raw_value == "":
-                return False, self.tr("Please select a prefecture.")
+        try:
+            self._selection(parameters, context)
+        except QgsProcessingException as e:
+            return False, str(e)
 
         if parameters.get(self.EXTENT) not in (None, ""):
             extent = self.parameterAsExtent(parameters, self.EXTENT, context)
@@ -161,18 +202,52 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
             return None
         return MOELoaderDialog(self, parent=parent)
 
-    def processAlgorithm(self, parameters, context, feedback):
-        dataset_idx = self.parameterAsEnum(parameters, self.CATEGORY, context)
-        dataset_key, has_prefecture = self._dataset_mapping[dataset_idx]
+    def _selection(self, parameters, context):
+        """The key of the dataset to load and the JIS code of its prefecture,
+        None for the datasets not published per prefecture."""
+        dataset_key = self.parameterAsString(parameters, self.DATASET, context).strip()
+        if not dataset_key:
+            dataset_idx = self.parameterAsEnum(parameters, self.CATEGORY, context)
+            dataset_key, _ = self._dataset_mapping[dataset_idx]
+        elif dataset_key not in DATASETS:
+            raise QgsProcessingException(
+                self.tr("Unknown dataset ID: {value}. The IDs are: {ids}").format(
+                    value=dataset_key, ids=_dataset_list()
+                )
+            )
 
+        if not DATASETS[dataset_key]["has_prefecture"]:
+            return dataset_key, None
+
+        value = self.parameterAsString(parameters, self.PREFECTURE_CODE, context)
+        value = value.strip()
+        if value:
+            pref_code = value.zfill(2)
+            if pref_code not in PREFECTURES:
+                raise QgsProcessingException(
+                    self.tr(
+                        "Unknown prefecture code: {value}. The JIS codes are: {codes}"
+                    ).format(value=value, codes=_prefecture_list())
+                )
+            return dataset_key, pref_code
+
+        if parameters.get(self.PREFECTURE) in (None, ""):
+            raise QgsProcessingException(self.tr("Please select a prefecture."))
+        pref_idx = self.parameterAsEnum(parameters, self.PREFECTURE, context)
+        return dataset_key, list(PREFECTURES)[pref_idx]
+
+    def processAlgorithm(self, parameters, context, feedback):
+        dataset_key, pref_code = self._selection(parameters, context)
         dataset = DATASETS[dataset_key]
         url = dataset["url"]
 
+        has_prefecture = pref_code is not None
+        pref_idx = None
         if has_prefecture:
-            pref_idx = self.parameterAsEnum(parameters, self.PREFECTURE, context)
-            pref_code = list(PREFECTURES.keys())[pref_idx]
-            pref_name = PREFECTURE_NAMES_EN[pref_code]
-            url = url.format(pref_code=pref_code, pref_name=pref_name)
+            pref_idx = list(PREFECTURES).index(pref_code)
+            url = url.format(
+                pref_code=pref_code, pref_name=PREFECTURE_NAMES_EN[pref_code]
+            )
 
         feedback.pushInfo(f"Loading from: {url}")
 
@@ -185,7 +260,7 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
                 url,
                 dataset,
                 has_prefecture,
-                pref_idx if has_prefecture else None,
+                pref_idx,
                 parameters,
                 context,
                 feedback,
@@ -204,7 +279,7 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
             dataset=dataset,
             dataset_key=dataset_key,
             has_prefecture=has_prefecture,
-            pref_idx=pref_idx if has_prefecture else None,
+            pref_idx=pref_idx,
         )
 
     def _fetch_json(self, url, feedback, error_context):
@@ -640,6 +715,13 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
                 "The style is also saved as a QML file and returned as STYLE. "
                 "When you load OUTPUT yourself, as after processing.run(), "
                 "apply it with layer.loadNamedStyle(STYLE)."
+            ),
+            self.tr(
+                "From Python, select the dataset by its ID with DATASET and the "
+                "prefecture by its JIS code with PREFECTURE_CODE, as "
+                '{"DATASET": "vg_50000", "PREFECTURE_CODE": "13"} for the '
+                "1/50,000 vegetation map of Tokyo: CATEGORY and PREFECTURE take "
+                "positions in their lists."
             ),
         ]
         return "\n".join(paragraphs)

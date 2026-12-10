@@ -33,17 +33,20 @@ from .settings_datasets import DATASETS
 from .settings_prefecture import PREFECTURE_NAMES_EN, PREFECTURES
 
 
-def _dataset_list():
-    return ", ".join(f"{key} ({dataset['name']})" for key, dataset in DATASETS.items())
+# Read as xmin,xmax,ymin,ymax, in the CRS in brackets
+EXTENT_EXAMPLE = "139.6,139.8,35.6,35.8 [EPSG:4326]"
+
+
+def _dataset_list(per_prefecture_only=False):
+    return ", ".join(
+        f"{key} ({dataset['name']})"
+        for key, dataset in DATASETS.items()
+        if dataset["has_prefecture"] or not per_prefecture_only
+    )
 
 
 def _prefecture_list():
     return ", ".join(f"{code} ({name})" for code, name in PREFECTURES.items())
-
-
-def _advanced(definition):
-    definition.setFlags(definition.flags() | Qgis.ProcessingParameterFlag.Advanced)
-    return definition
 
 
 class _StylePostProcessor(QgsProcessingLayerPostProcessorInterface):
@@ -89,93 +92,126 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
             )
             dataset_options.append(dataset["name"])
 
-        self.addParameter(
+        # The help is the tooltip of each parameter in the dialog, and
+        # processing.algorithmHelp() prints it for code and AI agents
+        self._add_parameter(
             QgsProcessingParameterEnum(
                 self.CATEGORY,
                 self.tr("Dataset"),
                 options=dataset_options,
                 defaultValue=0,
-            )
+            ),
+            self.tr(
+                "The position of the dataset in the list, from 0. New datasets "
+                "are added at the end, so the positions do not change. To select "
+                "the dataset by its ID, use DATASET."
+            ),
         )
 
-        # CATEGORY and PREFECTURE take positions in their lists, which code
-        # easily mistakes for IDs and JIS codes
-        dataset_id = _advanced(
+        self._add_parameter(
             QgsProcessingParameterString(
                 self.DATASET, self.tr("Dataset ID"), optional=True
-            )
-        )
-        dataset_id.setHelp(
+            ),
             self.tr(
                 "Selects the dataset by its ID instead of its position in "
                 "Dataset. The IDs are: {ids}"
-            ).format(ids=_dataset_list())
+            ).format(ids=_dataset_list()),
+            advanced=True,
         )
-        self.addParameter(dataset_id)
 
-        prefecture_names = list(PREFECTURES.values())
-        self.addParameter(
+        self._add_parameter(
             QgsProcessingParameterEnum(
                 self.PREFECTURE,
                 self.tr("Prefectures"),
-                options=prefecture_names,
+                options=list(PREFECTURES.values()),
                 optional=True,
                 defaultValue=None,
-            )
+            ),
+            self.tr(
+                "Required only for the datasets published per prefecture: "
+                "{datasets}. The position of the prefecture in the list, from 0, "
+                "not its JIS code: Tokyo is 12. To select the prefecture by its "
+                "JIS code, use PREFECTURE_CODE."
+            ).format(datasets=_dataset_list(per_prefecture_only=True)),
         )
 
-        prefecture_code = _advanced(
+        self._add_parameter(
             QgsProcessingParameterString(
                 self.PREFECTURE_CODE, self.tr("Prefecture code (JIS)"), optional=True
-            )
-        )
-        prefecture_code.setHelp(
+            ),
             self.tr(
                 "Selects the prefecture by its JIS code instead of its position "
                 "in Prefectures: from 01 (Hokkaido) to 47 (Okinawa), and 13 for "
                 "Tokyo."
-            )
+            ),
+            advanced=True,
         )
-        self.addParameter(prefecture_code)
 
-        self.addParameter(
+        self._add_parameter(
             QgsProcessingParameterExtent(
                 self.EXTENT,
                 self.tr("Extent to load"),
                 optional=True,
                 defaultValue=None,
-            )
+            ),
+            self.tr(
+                "Only the features intersecting the extent are downloaded. As a "
+                "string, give xmin,xmax,ymin,ymax [CRS] in this order, such as "
+                "{example}. Without a CRS, the coordinates are taken to be in the "
+                "CRS of the project."
+            ).format(example=EXTENT_EXAMPLE),
         )
 
-        self.addParameter(
+        self._add_parameter(
             QgsProcessingParameterCrs(
                 self.CRS,
                 self.tr("Output coordinate system"),
                 optional=True,
                 defaultValue=None,
-            )
+            ),
+            self.tr(
+                "Reprojects the features when saving them. When empty, they keep "
+                "the CRS of the service. Not used for ArcGIS Feature Service "
+                "layers."
+            ),
         )
 
-        self.addParameter(
+        self._add_parameter(
             QgsProcessingParameterBoolean(
                 self.ADD_AS_ARCGIS_LAYER,
                 self.tr("Add as ArcGIS REST Server layer"),
                 optional=True,
                 defaultValue=False,
-            )
+            ),
+            self.tr(
+                "Adds the data as an ArcGIS Feature Service layer instead of "
+                "downloading the features. CRS is then not used."
+            ),
         )
 
-        self.addParameter(
+        self._add_parameter(
             QgsProcessingParameterFeatureSink(
                 self.OUTPUT,
                 self.tr("Output layer"),
                 createByDefault=False,
-            )
+            ),
+            self.tr(
+                "Where to save the features. GeoPackage stores the style in the "
+                "table, other formats in a QML file next to the output."
+            ),
         )
 
         # Callers such as processing.run() open OUTPUT without the style saved
         # with it: they apply this file themselves
         self.addOutput(QgsProcessingOutputFile(self.STYLE, self.tr("Style file")))
+
+    def _add_parameter(self, definition, help_text, advanced=False):
+        definition.setHelp(help_text)
+        if advanced:
+            definition.setFlags(
+                definition.flags() | Qgis.ProcessingParameterFlag.Advanced
+            )
+        self.addParameter(definition)
 
     def checkParameterValues(self, parameters, context):
         try:

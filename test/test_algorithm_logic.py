@@ -29,7 +29,11 @@ from qgis.PyQt.QtCore import QCoreApplication, QTranslator
 from qgis.PyQt.QtGui import QColor
 from qgis.testing import start_app
 
-from data_loader.algorithm import MOELoaderAlgorithm, _StylePostProcessor
+from data_loader.algorithm import (
+    EXTENT_EXAMPLE,
+    MOELoaderAlgorithm,
+    _StylePostProcessor,
+)
 from data_loader.settings_datasets import DATASETS
 from data_loader.settings_prefecture import PREFECTURES
 
@@ -534,6 +538,62 @@ class TestSelection(_InitializedAlgorithmTestCase):
             self.assertIn(f"{key} ({dataset['name']})", help_text)
 
 
+class TestParameterHelp(_InitializedAlgorithmTestCase):
+    """The help of each parameter, which the dialog shows as its tooltip and
+    processing.algorithmHelp() prints for code and AI agents."""
+
+    def _help(self, name):
+        return self.alg.parameterDefinition(name).help()
+
+    def test_every_parameter_has_help(self):
+        for definition in self.alg.parameterDefinitions():
+            with self.subTest(parameter=definition.name()):
+                self.assertTrue(definition.help())
+
+    def test_every_help_is_translated(self):
+        english = {d.name(): d.help() for d in self.alg.parameterDefinitions()}
+        _install_japanese(self)
+        alg = MOELoaderAlgorithm()
+        alg.initAlgorithm()
+        for definition in alg.parameterDefinitions():
+            with self.subTest(parameter=definition.name()):
+                self.assertNotEqual(definition.help(), english[definition.name()])
+
+    def test_prefecture_help_names_the_datasets_published_per_prefecture(self):
+        help_text = self._help("PREFECTURE")
+        for key, dataset in DATASETS.items():
+            with self.subTest(dataset=key):
+                if dataset["has_prefecture"]:
+                    self.assertIn(f"{key} ({dataset['name']})", help_text)
+                else:
+                    self.assertNotIn(key, help_text)
+
+    def test_extent_example_is_read_as_described(self):
+        self.assertIn(EXTENT_EXAMPLE, self._help("EXTENT"))
+        parameters = {"EXTENT": EXTENT_EXAMPLE}
+
+        # xmin,xmax,ymin,ymax
+        self.assertEqual(
+            self.alg.parameterAsExtent(parameters, "EXTENT", self.context),
+            QgsRectangle(139.6, 35.6, 139.8, 35.8),
+        )
+        self.assertEqual(
+            self.alg.parameterAsExtentCrs(parameters, "EXTENT", self.context).authid(),
+            "EPSG:4326",
+        )
+
+    def test_extent_without_crs_is_in_the_crs_of_the_project(self):
+        project = QgsProject()
+        project.setCrs(QgsCoordinateReferenceSystem("EPSG:6677"))
+        self.context.setProject(project)
+        parameters = {"EXTENT": EXTENT_EXAMPLE.split(" [")[0]}
+
+        self.assertEqual(
+            self.alg.parameterAsExtentCrs(parameters, "EXTENT", self.context).authid(),
+            "EPSG:6677",
+        )
+
+
 class TestExtentParameter(unittest.TestCase):
     """The optional extent to load, which the service ignores when it has no area."""
 
@@ -618,6 +678,14 @@ class TestAlgorithmIdentity(unittest.TestCase):
         self.assertIn("geoportal", help_str.lower())
 
 
+def _install_japanese(test_case):
+    """Translates the plugin into Japanese until the end of the test."""
+    translator = QTranslator()
+    test_case.assertTrue(translator.load(QM_JA))
+    QCoreApplication.installTranslator(translator)
+    test_case.addCleanup(QCoreApplication.removeTranslator, translator)
+
+
 def _tool_list_text(text):
     """The text as Mapsuke's tool list shows it: without tags and entities,
     and with each run of whitespace as one space."""
@@ -636,12 +704,6 @@ class TestToolListEntry(unittest.TestCase):
 
     def setUp(self):
         self.alg = MOELoaderAlgorithm()
-
-    def _install_japanese(self):
-        translator = QTranslator()
-        self.assertTrue(translator.load(QM_JA))
-        QCoreApplication.installTranslator(translator)
-        self.addCleanup(QCoreApplication.removeTranslator, translator)
 
     def _assert_kinds(self, kinds):
         name = _tool_list_text(self.alg.displayName())
@@ -663,7 +725,7 @@ class TestToolListEntry(unittest.TestCase):
         )
 
     def test_japanese(self):
-        self._install_japanese()
+        _install_japanese(self)
         self.assertIn("環境ジオポータル", self.alg.displayName())
         self._assert_kinds(
             {
@@ -674,7 +736,7 @@ class TestToolListEntry(unittest.TestCase):
 
     def test_every_paragraph_is_translated(self):
         english = self.alg.shortHelpString().split("\n")
-        self._install_japanese()
+        _install_japanese(self)
         japanese = self.alg.shortHelpString().split("\n")
         self.assertEqual(len(japanese), len(english))
         for source, translation in zip(english, japanese):

@@ -20,9 +20,7 @@ def _wrapper(dialog, name):
     return parameter_wrapper(dialog, name)
 
 
-class TestPrefectureFollowsDataset(unittest.TestCase):
-    """The prefecture is enabled only for the datasets published per prefecture."""
-
+class _DialogTestCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -30,6 +28,10 @@ class TestPrefectureFollowsDataset(unittest.TestCase):
         # The dialog comes from the Processing plugin, which QGIS itself puts
         # on the path
         sys.path.append(os.path.join(QgsApplication.pkgDataPath(), "python", "plugins"))
+
+
+class TestPrefectureFollowsDataset(_DialogTestCase):
+    """The prefecture is enabled only for the datasets published per prefecture."""
 
     def setUp(self):
         self.dialog = MOELoaderAlgorithm().create().createCustomParametersWidget()
@@ -80,6 +82,16 @@ class TestPrefectureFollowsDataset(unittest.TestCase):
         self.assertFalse(self._prefecture_enabled())
         self.dialog.setParameters({"CATEGORY": DATASET_KEYS.index("vg_50000")})
         self.assertTrue(self._prefecture_enabled())
+
+
+class TestOutputDefault(_DialogTestCase):
+    """OUTPUT is optional, for ArcGIS Feature Service layers, but the dialog
+    still saves to a temporary layer by default."""
+
+    def test_saves_to_a_temporary_layer_by_default(self):
+        dialog = MOELoaderAlgorithm().create().createCustomParametersWidget()
+        value = _wrapper(dialog, "OUTPUT").parameterValue()
+        self.assertEqual(value.sink.staticValue(), "TEMPORARY_OUTPUT")
 
 
 class TestDialogFallback(unittest.TestCase):

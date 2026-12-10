@@ -1,7 +1,6 @@
 import contextlib
 import os
 import re
-import tempfile
 
 from qgis.core import (
     Qgis,
@@ -16,11 +15,16 @@ from qgis.core import (
     QgsProcessingContext,
     QgsProcessingException,
     QgsProcessingLayerPostProcessorInterface,
+    QgsProcessingOutputFile,
+    QgsProcessingOutputNumber,
+    QgsProcessingOutputString,
     QgsProcessingParameterBoolean,
     QgsProcessingParameterCrs,
     QgsProcessingParameterEnum,
     QgsProcessingParameterExtent,
     QgsProcessingParameterFeatureSink,
+    QgsProcessingParameterString,
+    QgsProcessingUtils,
     QgsVectorLayer,
 )
 from qgis.PyQt.QtCore import QCoreApplication
@@ -31,13 +35,28 @@ from .settings_datasets import DATASETS
 from .settings_prefecture import PREFECTURE_NAMES_EN, PREFECTURES
 
 
+# Read as xmin,xmax,ymin,ymax, in the CRS in brackets
+EXTENT_EXAMPLE = "139.6,139.8,35.6,35.8 [EPSG:4326]"
+
+
+def _dataset_list(per_prefecture_only=False):
+    return ", ".join(
+        f"{key} ({dataset['name']})"
+        for key, dataset in DATASETS.items()
+        if dataset["has_prefecture"] or not per_prefecture_only
+    )
+
+
+def _prefecture_list():
+    return ", ".join(f"{code} ({name})" for code, name in PREFECTURES.items())
+
+
 class _StylePostProcessor(QgsProcessingLayerPostProcessorInterface):
     _instance = None
 
-    def __init__(self, qml_path, remove_after=False):
+    def __init__(self, qml_path):
         super().__init__()
         self.qml_path = qml_path
-        self.remove_after = remove_after
         _StylePostProcessor._instance = self
 
     def postProcessLayer(self, layer, context, feedback):
@@ -49,19 +68,21 @@ class _StylePostProcessor(QgsProcessingLayerPostProcessorInterface):
             feedback.pushInfo(f"Applied style to layer: {layer.name()}")
         else:
             feedback.pushWarning(f"Failed to apply style: {message}")
-        if self.remove_after:
-            with contextlib.suppress(OSError):
-                os.remove(self.qml_path)
 
 
 class MOELoaderAlgorithm(QgsProcessingAlgorithm):
     DATASET = "DATASET"
     CATEGORY = "CATEGORY"
     PREFECTURE = "PREFECTURE"
+    PREFECTURE_CODE = "PREFECTURE_CODE"
     EXTENT = "EXTENT"
     CRS = "CRS"
     ADD_AS_ARCGIS_LAYER = "ADD_AS_ARCGIS_LAYER"
     OUTPUT = "OUTPUT"
+    STYLE = "STYLE"
+    FEATURE_COUNT = "FEATURE_COUNT"
+    SOURCE_URL = "SOURCE_URL"
+    ATTRIBUTION = "ATTRIBUTION"
 
     def initAlgorithm(self, config=None):
         self._dataset_mapping = []
@@ -76,69 +97,153 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
             )
             dataset_options.append(dataset["name"])
 
-        self.addParameter(
+        # The help is the tooltip of each parameter in the dialog, and
+        # processing.algorithmHelp() prints it for code and AI agents
+        self._add_parameter(
             QgsProcessingParameterEnum(
                 self.CATEGORY,
                 self.tr("Dataset"),
                 options=dataset_options,
                 defaultValue=0,
-            )
+            ),
+            self.tr(
+                "The position of the dataset in the list, from 0. New datasets "
+                "are added at the end, so the positions do not change. To select "
+                "the dataset by its ID, use DATASET."
+            ),
         )
 
-        prefecture_names = list(PREFECTURES.values())
-        self.addParameter(
+        self._add_parameter(
+            QgsProcessingParameterString(
+                self.DATASET, self.tr("Dataset ID"), optional=True
+            ),
+            self.tr(
+                "Selects the dataset by its ID instead of its position in "
+                "Dataset. The IDs are: {ids}"
+            ).format(ids=_dataset_list()),
+            advanced=True,
+        )
+
+        self._add_parameter(
             QgsProcessingParameterEnum(
                 self.PREFECTURE,
                 self.tr("Prefectures"),
-                options=prefecture_names,
+                options=list(PREFECTURES.values()),
                 optional=True,
                 defaultValue=None,
-            )
+            ),
+            self.tr(
+                "Required only for the datasets published per prefecture: "
+                "{datasets}. The position of the prefecture in the list, from 0, "
+                "not its JIS code: Tokyo is 12. To select the prefecture by its "
+                "JIS code, use PREFECTURE_CODE."
+            ).format(datasets=_dataset_list(per_prefecture_only=True)),
         )
 
-        self.addParameter(
+        self._add_parameter(
+            QgsProcessingParameterString(
+                self.PREFECTURE_CODE, self.tr("Prefecture code (JIS)"), optional=True
+            ),
+            self.tr(
+                "Selects the prefecture by its JIS code instead of its position "
+                "in Prefectures: from 01 (Hokkaido) to 47 (Okinawa), and 13 for "
+                "Tokyo."
+            ),
+            advanced=True,
+        )
+
+        self._add_parameter(
             QgsProcessingParameterExtent(
                 self.EXTENT,
                 self.tr("Extent to load"),
                 optional=True,
                 defaultValue=None,
-            )
+            ),
+            self.tr(
+                "Only the features intersecting the extent are downloaded. As a "
+                "string, give xmin,xmax,ymin,ymax [CRS] in this order, such as "
+                "{example}. Without a CRS, the coordinates are taken to be in the "
+                "CRS of the project."
+            ).format(example=EXTENT_EXAMPLE),
         )
 
-        self.addParameter(
+        self._add_parameter(
             QgsProcessingParameterCrs(
                 self.CRS,
                 self.tr("Output coordinate system"),
                 optional=True,
                 defaultValue=None,
-            )
+            ),
+            self.tr(
+                "Reprojects the features when saving them. When empty, they keep "
+                "the CRS of the service. Not used for ArcGIS Feature Service "
+                "layers."
+            ),
         )
 
-        self.addParameter(
+        self._add_parameter(
             QgsProcessingParameterBoolean(
                 self.ADD_AS_ARCGIS_LAYER,
                 self.tr("Add as ArcGIS REST Server layer"),
                 optional=True,
                 defaultValue=False,
-            )
+            ),
+            self.tr(
+                "Adds the data as an ArcGIS Feature Service layer instead of "
+                "downloading the features. CRS is then not used."
+            ),
         )
 
-        self.addParameter(
+        self._add_parameter(
+            # Unused for ArcGIS Feature Service layers, so optional;
+            # createByDefault keeps a temporary layer as the default in the dialog
             QgsProcessingParameterFeatureSink(
                 self.OUTPUT,
                 self.tr("Output layer"),
-                createByDefault=False,
-            )
+                optional=True,
+                createByDefault=True,
+            ),
+            self.tr(
+                "Where to save the features. GeoPackage stores the style in the "
+                "table, other formats in a QML file next to the output. Not "
+                "needed when adding the data as an ArcGIS Feature Service layer."
+            ),
         )
 
-    def checkParameterValues(self, parameters, context):
-        dataset_idx = self.parameterAsEnum(parameters, self.CATEGORY, context)
-        _, has_prefecture = self._dataset_mapping[dataset_idx]
+        # Callers such as processing.run() open OUTPUT without the style saved
+        # with it: they apply this file themselves
+        self.addOutput(QgsProcessingOutputFile(self.STYLE, self.tr("Style file")))
+        self.addOutput(
+            QgsProcessingOutputNumber(self.FEATURE_COUNT, self.tr("Number of features"))
+        )
+        self.addOutput(
+            QgsProcessingOutputString(self.SOURCE_URL, self.tr("Source URL"))
+        )
+        self.addOutput(
+            QgsProcessingOutputString(self.ATTRIBUTION, self.tr("Credit line"))
+        )
 
-        if has_prefecture:
-            raw_value = parameters.get(self.PREFECTURE)
-            if raw_value is None or raw_value == "":
-                return False, self.tr("Please select a prefecture.")
+    def _add_parameter(self, definition, help_text, advanced=False):
+        definition.setHelp(help_text)
+        if advanced:
+            definition.setFlags(
+                definition.flags() | Qgis.ProcessingParameterFlag.Advanced
+            )
+        self.addParameter(definition)
+
+    def checkParameterValues(self, parameters, context):
+        try:
+            self._selection(parameters, context)
+        except QgsProcessingException as e:
+            return False, str(e)
+
+        add_as_arcgis_layer = self.parameterAsBool(
+            parameters, self.ADD_AS_ARCGIS_LAYER, context
+        )
+        if not add_as_arcgis_layer and not parameters.get(self.OUTPUT):
+            return False, self.tr(
+                "Please specify the save location for the output layer."
+            )
 
         if parameters.get(self.EXTENT) not in (None, ""):
             extent = self.parameterAsExtent(parameters, self.EXTENT, context)
@@ -159,18 +264,52 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
             return None
         return MOELoaderDialog(self, parent=parent)
 
-    def processAlgorithm(self, parameters, context, feedback):
-        dataset_idx = self.parameterAsEnum(parameters, self.CATEGORY, context)
-        dataset_key, has_prefecture = self._dataset_mapping[dataset_idx]
+    def _selection(self, parameters, context):
+        """The key of the dataset to load and the JIS code of its prefecture,
+        None for the datasets not published per prefecture."""
+        dataset_key = self.parameterAsString(parameters, self.DATASET, context).strip()
+        if not dataset_key:
+            dataset_idx = self.parameterAsEnum(parameters, self.CATEGORY, context)
+            dataset_key, _ = self._dataset_mapping[dataset_idx]
+        elif dataset_key not in DATASETS:
+            raise QgsProcessingException(
+                self.tr("Unknown dataset ID: {value}. The IDs are: {ids}").format(
+                    value=dataset_key, ids=_dataset_list()
+                )
+            )
 
+        if not DATASETS[dataset_key]["has_prefecture"]:
+            return dataset_key, None
+
+        value = self.parameterAsString(parameters, self.PREFECTURE_CODE, context)
+        value = value.strip()
+        if value:
+            pref_code = value.zfill(2)
+            if pref_code not in PREFECTURES:
+                raise QgsProcessingException(
+                    self.tr(
+                        "Unknown prefecture code: {value}. The JIS codes are: {codes}"
+                    ).format(value=value, codes=_prefecture_list())
+                )
+            return dataset_key, pref_code
+
+        if parameters.get(self.PREFECTURE) in (None, ""):
+            raise QgsProcessingException(self.tr("Please select a prefecture."))
+        pref_idx = self.parameterAsEnum(parameters, self.PREFECTURE, context)
+        return dataset_key, list(PREFECTURES)[pref_idx]
+
+    def processAlgorithm(self, parameters, context, feedback):
+        dataset_key, pref_code = self._selection(parameters, context)
         dataset = DATASETS[dataset_key]
         url = dataset["url"]
 
+        has_prefecture = pref_code is not None
+        pref_idx = None
         if has_prefecture:
-            pref_idx = self.parameterAsEnum(parameters, self.PREFECTURE, context)
-            pref_code = list(PREFECTURES.keys())[pref_idx]
-            pref_name = PREFECTURE_NAMES_EN[pref_code]
-            url = url.format(pref_code=pref_code, pref_name=pref_name)
+            pref_idx = list(PREFECTURES).index(pref_code)
+            url = url.format(
+                pref_code=pref_code, pref_name=PREFECTURE_NAMES_EN[pref_code]
+            )
 
         feedback.pushInfo(f"Loading from: {url}")
 
@@ -179,33 +318,49 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
         )
 
         if add_as_arcgis_layer:
-            layer_id = self._load_as_arcgis_layer(
+            results = self._load_as_arcgis_layer(
                 url,
                 dataset,
                 has_prefecture,
-                pref_idx if has_prefecture else None,
+                pref_idx,
                 parameters,
                 context,
                 feedback,
             )
-            return {"OUTPUT": layer_id}
-
-        if not parameters.get(self.OUTPUT):
-            raise QgsProcessingException(
-                self.tr("Please specify the save location for the output layer.")
+        else:
+            if not parameters.get(self.OUTPUT):
+                raise QgsProcessingException(
+                    self.tr("Please specify the save location for the output layer.")
+                )
+            results = self._save_to_file(
+                url,
+                parameters,
+                context,
+                feedback,
+                dataset=dataset,
+                dataset_key=dataset_key,
+                has_prefecture=has_prefecture,
+                pref_idx=pref_idx,
             )
 
-        file_output = self._save_to_file(
-            url,
-            parameters,
-            context,
-            feedback,
-            dataset=dataset,
-            dataset_key=dataset_key,
-            has_prefecture=has_prefecture,
-            pref_idx=pref_idx if has_prefecture else None,
+        results[self.ATTRIBUTION] = self._attribution(dataset, pref_idx)
+        return results
+
+    def _attribution(self, dataset, pref_idx):
+        """The credit line, as the terms of use of the Biodiversity Center,
+        which the license of every dataset refers to, ask for it."""
+        title = dataset["title"]
+        if pref_idx is None:
+            item_id = dataset["item_id"]
+        else:
+            pref_code = list(PREFECTURES)[pref_idx]
+            item_id = dataset["item_ids"][pref_code]
+            title = title.format(pref_code=pref_code, prefecture=PREFECTURES[pref_code])
+        return self.tr('Source: "{title}" ({credit}) ({url}), CC BY 4.0').format(
+            title=title,
+            credit=dataset["credit"],
+            url=f"https://geoportal.env.go.jp/datasets/{item_id}/about",
         )
-        return {"OUTPUT": file_output}
 
     def _fetch_json(self, url, feedback, error_context):
         try:
@@ -378,7 +533,12 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
             ),
         )
         feedback.pushInfo(f"Successfully loaded layer: {layer_name}")
-        return vector_layer.id()
+        # The layer has the style of the service: no STYLE
+        return {
+            self.OUTPUT: vector_layer.id(),
+            self.FEATURE_COUNT: vector_layer.featureCount(),
+            self.SOURCE_URL: layer_url,
+        }
 
     def _save_to_file(
         self,
@@ -484,8 +644,6 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
         # QGIS registers the output when "Open output file after running
         # algorithm" is checked and loads it on the main thread afterwards
         will_load = context.willLoadLayerOnCompletion(dest_id)
-        if not (is_file_output or will_load):
-            return dest_id
 
         layer_name = self._build_layer_name(dataset, has_prefecture, pref_idx)
         # A .qml next to the output belongs to the whole file, so the tables of
@@ -505,13 +663,13 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
             details = context.layerToLoadOnCompletionDetails(dest_id)
             details.name = layer_name
             if qml_path:
-                details.setPostProcessor(
-                    _StylePostProcessor(qml_path, remove_after=not next_to_output)
-                )
-        elif qml_path and not next_to_output:
-            with contextlib.suppress(OSError):
-                os.remove(qml_path)
-        return dest_id
+                details.setPostProcessor(_StylePostProcessor(qml_path))
+        return {
+            self.OUTPUT: dest_id,
+            self.STYLE: qml_path,
+            self.FEATURE_COUNT: processed,
+            self.SOURCE_URL: layer_url,
+        }
 
     def _open_style_storing_output(self, dest_id):
         """The output layer if its format can store styles, as GeoPackage can."""
@@ -551,8 +709,9 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
             base, _ = os.path.splitext(output_path)
             qml_path = base + ".qml"
         else:
-            fd, qml_path = tempfile.mkstemp(suffix=".qml")
-            os.close(fd)
+            # Returned as STYLE, so kept: QGIS removes its Processing temporary
+            # folder when it exits
+            qml_path = QgsProcessingUtils.generateTempFilename(f"{dataset_key}.qml")
 
         # Use bundled QML if available
         bundled_qml = self._get_bundled_qml(dataset_key)
@@ -619,18 +778,56 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
         return None
 
     def shortHelpString(self):
-        return self.tr(
-            'This is a plugin to directly load data from the "<a href="https://geoportal.env.go.jp/">Environmental GeoPortal</a>," a geospatial information portal site provided by the Ministry of the Environment, into QGIS.\n'
-            "When you select the dataset and output destination, the file and style settings are automatically saved.\n"
-            "If you specify an extent to load, such as a rectangle drawn on the map canvas or the extent of a layer, only the features intersecting it are downloaded.\n"
-            "If necessary, it can be loaded as an ArcGIS Feature Service layer."
-        )
+        paragraphs = [
+            self.tr(
+                "Vegetation, mammal, bear, coral and seagrass maps of Japan, "
+                'downloaded from <a href="https://geoportal.env.go.jp/">MOE GeoPortal</a>, '
+                "the geospatial information portal site of the Ministry of the "
+                "Environment (CC BY 4.0)."
+            ),
+            self.tr(
+                "Datasets: the 1/50,000 vegetation maps by prefecture, the 2024 "
+                "vegetation maps by block, the vegetation overview map of the "
+                "Northern Territories, the distribution maps of badgers, foxes "
+                "and raccoon dogs, the national distribution meshes of bears and "
+                "sika deer, the coral maps of the 4th and 5th surveys and the "
+                "seagrass and seaweed bed maps of the 4th and 5th surveys."
+            ),
+            self.tr(
+                "The features are saved to the output with their style. If you "
+                "specify an extent to load, such as a rectangle drawn on the map "
+                "canvas or the extent of a layer, only the features intersecting "
+                "it are downloaded. If necessary, the data can be added as an "
+                "ArcGIS Feature Service layer instead."
+            ),
+            self.tr(
+                "The style is also saved as a QML file and returned as STYLE. "
+                "When you load OUTPUT yourself, as after processing.run(), "
+                "apply it with layer.loadNamedStyle(STYLE)."
+            ),
+            self.tr(
+                "From Python, select the dataset by its ID with DATASET and the "
+                "prefecture by its JIS code with PREFECTURE_CODE, as "
+                '{"DATASET": "vg_50000", "PREFECTURE_CODE": "13"} for the '
+                "1/50,000 vegetation map of Tokyo: CATEGORY and PREFECTURE take "
+                "positions in their lists."
+            ),
+            self.tr(
+                "FEATURE_COUNT is the number of features, SOURCE_URL the URL of "
+                "the layer of the service and ATTRIBUTION the credit line to show "
+                "with the data. If you edit or process the data, also state that "
+                "and who did it, as the terms of use require."
+            ),
+        ]
+        return "\n".join(paragraphs)
 
     def name(self):
         return "moe_geoportal_loader"
 
     def displayName(self):
-        return self.tr("Load the data from Environmental GeoPortal")
+        return self.tr(
+            "Load MOE GeoPortal data (vegetation, mammals, corals, seagrass beds)"
+        )
 
     def group(self):
         return None

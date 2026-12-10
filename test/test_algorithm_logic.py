@@ -1,7 +1,9 @@
 import os
+import re
 import shutil
 import tempfile
 import unittest
+from html import unescape
 from unittest.mock import MagicMock, patch
 
 from qgis.core import (
@@ -14,19 +16,30 @@ from qgis.core import (
     QgsPointXY,
     QgsProcessingContext,
     QgsProcessingException,
+    QgsProcessingOutputFile,
     QgsProcessingOutputLayerDefinition,
+    QgsProcessingOutputNumber,
+    QgsProcessingOutputString,
     QgsProcessingParameterExtent,
+    QgsProcessingUtils,
     QgsProject,
     QgsRectangle,
     QgsReferencedRectangle,
     QgsVectorLayer,
 )
+from qgis.PyQt.QtCore import QCoreApplication, QTranslator
 from qgis.PyQt.QtGui import QColor
 from qgis.testing import start_app
 
-from data_loader.algorithm import MOELoaderAlgorithm, _StylePostProcessor
+from data_loader.algorithm import (
+    EXTENT_EXAMPLE,
+    MOELoaderAlgorithm,
+    _StylePostProcessor,
+)
 from data_loader.settings_datasets import DATASETS
 from data_loader.settings_prefecture import PREFECTURES
+
+QM_JA = os.path.join(os.path.dirname(__file__), "..", "i18n", "data_loader_ja.qm")
 
 
 class TestExtractOutputPath(unittest.TestCase):
@@ -383,49 +396,226 @@ class TestResolveLayerUrlAndMeta(unittest.TestCase):
             self.feedback.pushWarning.assert_called_once()
 
 
-class TestCheckParameterValues(unittest.TestCase):
-    """Tests for MOELoaderAlgorithm.checkParameterValues"""
+ANAGUMA = list(DATASETS).index("anaguma")
+VG_50000 = list(DATASETS).index("vg_50000")
+
+
+class _InitializedAlgorithmTestCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        start_app()
 
     def setUp(self):
         self.alg = MOELoaderAlgorithm()
-        self.context = MagicMock()
-        # Manually set up _dataset_mapping to avoid calling initAlgorithm
-        self.alg._dataset_mapping = [
-            ("vg_50000", True),  # index 0: prefecture-aware
-            ("coral_survey", False),  # index 1: no prefecture
-        ]
+        self.alg.initAlgorithm()
+        self.context = QgsProcessingContext()
 
-    def test_prefecture_required_but_missing_none(self):
-        parameters = {"CATEGORY": 0, "PREFECTURE": None}
-        with patch.object(self.alg, "parameterAsEnum", return_value=0):
-            ok, msg = self.alg.checkParameterValues(parameters, self.context)
-            self.assertFalse(ok)
 
-    def test_prefecture_required_but_missing_empty(self):
-        parameters = {"CATEGORY": 0, "PREFECTURE": ""}
-        with patch.object(self.alg, "parameterAsEnum", return_value=0):
-            ok, msg = self.alg.checkParameterValues(parameters, self.context)
-            self.assertFalse(ok)
+class TestCheckParameterValues(_InitializedAlgorithmTestCase):
+    """Invalid selections must stop the algorithm before it runs, with the
+    reason, which callers such as Mapsuke then get."""
+
+    def _check(self, **parameters):
+        parameters = {"OUTPUT": "TEMPORARY_OUTPUT", **parameters}
+        return self.alg.checkParameterValues(parameters, self.context)
+
+    def test_prefecture_required_but_missing(self):
+        for value in (None, ""):
+            with self.subTest(value=value):
+                ok, message = self._check(CATEGORY=VG_50000, PREFECTURE=value)
+                self.assertFalse(ok)
+                self.assertEqual(message, self.alg.tr("Please select a prefecture."))
 
     def test_prefecture_required_and_provided(self):
-        parameters = {"CATEGORY": 0, "PREFECTURE": 0}
-        with patch.object(self.alg, "parameterAsEnum", return_value=0):
-            with patch(
-                "qgis.core.QgsProcessingAlgorithm.checkParameterValues",
-                return_value=(True, ""),
-            ):
-                ok, msg = self.alg.checkParameterValues(parameters, self.context)
-                self.assertTrue(ok)
+        for parameters in ({"PREFECTURE": 0}, {"PREFECTURE_CODE": "13"}):
+            with self.subTest(parameters=parameters):
+                ok, message = self._check(CATEGORY=VG_50000, **parameters)
+                self.assertTrue(ok, message)
 
     def test_no_prefecture_required(self):
-        parameters = {"CATEGORY": 1, "PREFECTURE": None}
-        with patch.object(self.alg, "parameterAsEnum", return_value=1):
-            with patch(
-                "qgis.core.QgsProcessingAlgorithm.checkParameterValues",
-                return_value=(True, ""),
-            ):
-                ok, msg = self.alg.checkParameterValues(parameters, self.context)
-                self.assertTrue(ok)
+        ok, message = self._check(CATEGORY=ANAGUMA, PREFECTURE=None)
+        self.assertTrue(ok, message)
+
+    def test_arcgis_layer_needs_no_output(self):
+        parameters = {"CATEGORY": ANAGUMA, "ADD_AS_ARCGIS_LAYER": True}
+        ok, message = self.alg.checkParameterValues(parameters, self.context)
+        self.assertTrue(ok, message)
+
+    def test_saving_needs_an_output(self):
+        expected = self.alg.tr("Please specify the save location for the output layer.")
+        for output in ({}, {"OUTPUT": None}, {"OUTPUT": ""}):
+            for mode in ({}, {"ADD_AS_ARCGIS_LAYER": False}):
+                parameters = {"CATEGORY": ANAGUMA, **output, **mode}
+                with self.subTest(parameters=parameters):
+                    ok, message = self.alg.checkParameterValues(
+                        parameters, self.context
+                    )
+                    self.assertFalse(ok)
+                    self.assertEqual(message, expected)
+
+    def test_output_is_optional_but_created_by_default(self):
+        definition = self.alg.parameterDefinition("OUTPUT")
+        self.assertTrue(definition.flags() & Qgis.ProcessingParameterFlag.Optional)
+        self.assertTrue(definition.createByDefault())
+
+    def test_unknown_dataset_id_lists_the_ids(self):
+        ok, message = self._check(DATASET="no_such_dataset")
+        self.assertFalse(ok)
+        self.assertIn("no_such_dataset", message)
+        for key in DATASETS:
+            self.assertIn(key, message)
+
+    def test_unknown_prefecture_code_lists_the_codes(self):
+        ok, message = self._check(DATASET="vg_50000", PREFECTURE_CODE="48")
+        self.assertFalse(ok)
+        self.assertIn("48", message)
+        for code, name in PREFECTURES.items():
+            self.assertIn(f"{code} ({name})", message)
+
+
+class TestSelection(_InitializedAlgorithmTestCase):
+    """DATASET and PREFECTURE_CODE select by ID and JIS code and take
+    precedence over CATEGORY and PREFECTURE, which take positions."""
+
+    def _select(self, **parameters):
+        return self.alg._selection(parameters, self.context)
+
+    def test_positions_work_as_before(self):
+        self.assertEqual(self._select(CATEGORY=ANAGUMA), ("anaguma", None))
+        # Positions start at 0: 12 is Tokyo and 13 Kanagawa
+        self.assertEqual(
+            self._select(CATEGORY=VG_50000, PREFECTURE=12), ("vg_50000", "13")
+        )
+        self.assertEqual(
+            self._select(CATEGORY=VG_50000, PREFECTURE=13), ("vg_50000", "14")
+        )
+
+    def test_id_and_code_take_precedence(self):
+        self.assertEqual(
+            self._select(CATEGORY=VG_50000, DATASET="anaguma"), ("anaguma", None)
+        )
+        self.assertEqual(
+            self._select(
+                CATEGORY=ANAGUMA, DATASET="vg_50000", PREFECTURE=0, PREFECTURE_CODE="13"
+            ),
+            ("vg_50000", "13"),
+        )
+
+    def test_empty_values_fall_back_to_positions(self):
+        for empty in (None, ""):
+            with self.subTest(empty=empty):
+                self.assertEqual(
+                    self._select(
+                        CATEGORY=VG_50000,
+                        DATASET=empty,
+                        PREFECTURE=12,
+                        PREFECTURE_CODE=empty,
+                    ),
+                    ("vg_50000", "13"),
+                )
+
+    def test_leading_zero_may_be_omitted(self):
+        for value in ("1", 1, " 01 "):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    self._select(DATASET="vg_50000", PREFECTURE_CODE=value),
+                    ("vg_50000", "01"),
+                )
+
+    def test_prefecture_is_ignored_for_national_datasets(self):
+        self.assertEqual(
+            self._select(DATASET="anaguma", PREFECTURE=12, PREFECTURE_CODE="99"),
+            ("anaguma", None),
+        )
+
+    def test_invalid_values(self):
+        for parameters in (
+            {"DATASET": "Anaguma"},
+            {"DATASET": "vg_50000", "PREFECTURE_CODE": "00"},
+            {"DATASET": "vg_50000", "PREFECTURE_CODE": "48"},
+            {"DATASET": "vg_50000", "PREFECTURE_CODE": "131"},
+            {"DATASET": "vg_50000", "PREFECTURE_CODE": "-1"},
+            {"DATASET": "vg_50000", "PREFECTURE_CODE": "tokyo"},
+        ):
+            with self.subTest(parameters=parameters):
+                with self.assertRaises(QgsProcessingException):
+                    self._select(**parameters)
+
+    def test_new_parameters_are_advanced(self):
+        names = [definition.name() for definition in self.alg.parameterDefinitions()]
+        self.assertEqual(names[names.index("CATEGORY") + 1], "DATASET")
+        self.assertEqual(names[names.index("PREFECTURE") + 1], "PREFECTURE_CODE")
+        for name in ("DATASET", "PREFECTURE_CODE"):
+            with self.subTest(parameter=name):
+                flags = self.alg.parameterDefinition(name).flags()
+                self.assertTrue(flags & Qgis.ProcessingParameterFlag.Advanced)
+                self.assertTrue(flags & Qgis.ProcessingParameterFlag.Optional)
+        for name in ("CATEGORY", "PREFECTURE"):
+            with self.subTest(parameter=name):
+                flags = self.alg.parameterDefinition(name).flags()
+                self.assertFalse(flags & Qgis.ProcessingParameterFlag.Advanced)
+
+    def test_help_of_the_dataset_id_lists_every_dataset(self):
+        help_text = self.alg.parameterDefinition("DATASET").help()
+        for key, dataset in DATASETS.items():
+            self.assertIn(f"{key} ({dataset['name']})", help_text)
+
+
+class TestParameterHelp(_InitializedAlgorithmTestCase):
+    """The help of each parameter, which the dialog shows as its tooltip and
+    processing.algorithmHelp() prints for code and AI agents."""
+
+    def _help(self, name):
+        return self.alg.parameterDefinition(name).help()
+
+    def test_every_parameter_has_help(self):
+        for definition in self.alg.parameterDefinitions():
+            with self.subTest(parameter=definition.name()):
+                self.assertTrue(definition.help())
+
+    def test_every_help_is_translated(self):
+        english = {d.name(): d.help() for d in self.alg.parameterDefinitions()}
+        _install_japanese(self)
+        alg = MOELoaderAlgorithm()
+        alg.initAlgorithm()
+        for definition in alg.parameterDefinitions():
+            with self.subTest(parameter=definition.name()):
+                self.assertNotEqual(definition.help(), english[definition.name()])
+
+    def test_prefecture_help_names_the_datasets_published_per_prefecture(self):
+        help_text = self._help("PREFECTURE")
+        for key, dataset in DATASETS.items():
+            with self.subTest(dataset=key):
+                if dataset["has_prefecture"]:
+                    self.assertIn(f"{key} ({dataset['name']})", help_text)
+                else:
+                    self.assertNotIn(key, help_text)
+
+    def test_extent_example_is_read_as_described(self):
+        self.assertIn(EXTENT_EXAMPLE, self._help("EXTENT"))
+        parameters = {"EXTENT": EXTENT_EXAMPLE}
+
+        # xmin,xmax,ymin,ymax
+        self.assertEqual(
+            self.alg.parameterAsExtent(parameters, "EXTENT", self.context),
+            QgsRectangle(139.6, 35.6, 139.8, 35.8),
+        )
+        self.assertEqual(
+            self.alg.parameterAsExtentCrs(parameters, "EXTENT", self.context).authid(),
+            "EPSG:4326",
+        )
+
+    def test_extent_without_crs_is_in_the_crs_of_the_project(self):
+        project = QgsProject()
+        project.setCrs(QgsCoordinateReferenceSystem("EPSG:6677"))
+        self.context.setProject(project)
+        parameters = {"EXTENT": EXTENT_EXAMPLE.split(" [")[0]}
+
+        self.assertEqual(
+            self.alg.parameterAsExtentCrs(parameters, "EXTENT", self.context).authid(),
+            "EPSG:6677",
+        )
 
 
 class TestExtentParameter(unittest.TestCase):
@@ -512,6 +702,72 @@ class TestAlgorithmIdentity(unittest.TestCase):
         self.assertIn("geoportal", help_str.lower())
 
 
+def _install_japanese(test_case):
+    """Translates the plugin into Japanese until the end of the test."""
+    translator = QTranslator()
+    test_case.assertTrue(translator.load(QM_JA))
+    QCoreApplication.installTranslator(translator)
+    test_case.addCleanup(QCoreApplication.removeTranslator, translator)
+
+
+def _tool_list_text(text):
+    """The text as Mapsuke's tool list shows it: without tags and entities,
+    and with each run of whitespace as one space."""
+    return " ".join(unescape(re.sub(r"<[^>]+>", " ", text)).split())
+
+
+class TestToolListEntry(unittest.TestCase):
+    """Tool lists such as Mapsuke's show the display name and only the first
+    48 characters of the help: both must tell the kinds of data."""
+
+    HELP_LENGTH = 48
+
+    @classmethod
+    def setUpClass(cls):
+        start_app()
+
+    def setUp(self):
+        self.alg = MOELoaderAlgorithm()
+
+    def _assert_kinds(self, kinds):
+        name = _tool_list_text(self.alg.displayName())
+        help_text = _tool_list_text(self.alg.shortHelpString())[: self.HELP_LENGTH]
+        for kind in kinds["name"]:
+            with self.subTest(name=name, kind=kind):
+                self.assertIn(kind, name.lower())
+        for kind in kinds["help"]:
+            with self.subTest(help=help_text, kind=kind):
+                self.assertIn(kind, help_text.lower())
+
+    def test_english(self):
+        self.assertIn("MOE GeoPortal", self.alg.displayName())
+        self._assert_kinds(
+            {
+                "name": ["vegetation", "mammals", "corals", "seagrass"],
+                "help": ["vegetation", "mammal", "bear", "coral", "seagrass"],
+            }
+        )
+
+    def test_japanese(self):
+        _install_japanese(self)
+        self.assertIn("環境ジオポータル", self.alg.displayName())
+        self._assert_kinds(
+            {
+                "name": ["植生図", "哺乳類", "サンゴ", "藻場"],
+                "help": ["植生図", "哺乳類", "クマ", "サンゴ", "藻場"],
+            }
+        )
+
+    def test_every_paragraph_is_translated(self):
+        english = self.alg.shortHelpString().split("\n")
+        _install_japanese(self)
+        japanese = self.alg.shortHelpString().split("\n")
+        self.assertEqual(len(japanese), len(english))
+        for source, translation in zip(english, japanese):
+            with self.subTest(paragraph=source):
+                self.assertNotEqual(translation, source)
+
+
 class TestGetBundledQml(unittest.TestCase):
     """Tests for MOELoaderAlgorithm._get_bundled_qml"""
 
@@ -562,6 +818,18 @@ class TestSaveStyleQml(unittest.TestCase):
         self.assertEqual(qml_path, os.path.join(out_dir, "out.qml"))
         self.assertTrue(os.path.exists(qml_path))
         self.feedback.reportError.assert_not_called()
+
+    def test_saves_other_styles_in_the_processing_temporary_folder(self):
+        qml_path = self.alg._save_style_qml(
+            self.layer, "", "anaguma", False, self.feedback
+        )
+        self.assertTrue(os.path.exists(qml_path))
+        self.assertEqual(os.path.basename(qml_path), "anaguma.qml")
+        self.assertTrue(
+            os.path.realpath(qml_path).startswith(
+                os.path.realpath(QgsProcessingUtils.tempFolder())
+            )
+        )
 
     def test_reports_style_that_could_not_be_saved(self):
         output_path = os.path.join(tempfile.gettempdir(), "no_such_dir_xyz", "out.gpkg")
@@ -704,8 +972,8 @@ class TestOutputCrs(_MockedServiceTestCase):
     """The CRS parameter must reproject saved features, never relabel them."""
 
     def _save(self, crs):
-        dest_id = self._save_to_file({"CRS": crs, "OUTPUT": "TEMPORARY_OUTPUT"})
-        return self.context.temporaryLayerStore().mapLayer(dest_id)
+        results = self._save_to_file({"CRS": crs, "OUTPUT": "TEMPORARY_OUTPUT"})
+        return self.context.temporaryLayerStore().mapLayer(results["OUTPUT"])
 
     @staticmethod
     def _first_point(layer):
@@ -858,13 +1126,134 @@ class TestFailures(_MockedServiceTestCase):
             self._save_to_file({"CRS": "EPSG:6691", "OUTPUT": "TEMPORARY_OUTPUT"})
 
 
+class TestServiceUrl(_MockedServiceTestCase):
+    """The service and the layer name follow the selected dataset and prefecture."""
+
+    TOKYO = (
+        "https://svr-moej.gisservice.jp/arcgis/rest/services/Hosted/"
+        "veg50000_13tokyo/FeatureServer"
+    )
+
+    def _run(self, **parameters):
+        parameters = {"OUTPUT": "TEMPORARY_OUTPUT", **parameters}
+        return self.alg.processAlgorithm(parameters, self.context, self.feedback)
+
+    def _requested_url(self):
+        return self.alg._resolve_layer_url_and_meta.call_args[0][0]
+
+    def test_by_prefecture_code(self):
+        self._run(DATASET="vg_50000", PREFECTURE_CODE="13")
+        self.assertEqual(self._requested_url(), self.TOKYO)
+
+    def test_by_positions(self):
+        self._run(CATEGORY=VG_50000, PREFECTURE=12)
+        self.assertEqual(self._requested_url(), self.TOKYO)
+
+    def test_by_dataset_id(self):
+        self._run(CATEGORY=VG_50000, DATASET="anaguma")
+        self.assertEqual(self._requested_url(), DATASETS["anaguma"]["url"])
+
+    def test_layer_name_has_the_prefecture(self):
+        results = self._run(
+            DATASET="vg_50000", PREFECTURE_CODE="1", ADD_AS_ARCGIS_LAYER=True
+        )
+        details = self.context.layerToLoadOnCompletionDetails(results["OUTPUT"])
+        self.assertEqual(details.name, "北海道_現存植生図（1/50,000）")
+
+
+class TestResultOutputs(_MockedServiceTestCase):
+    """Both modes tell how many features were loaded, from where, and how to
+    credit them."""
+
+    ANAGUMA_CREDIT = (
+        'Source: "中大型哺乳類分布調査（アナグマ）" (環境省) '
+        "(https://geoportal.env.go.jp/datasets/01ca18d97eca4ca0863b677fffb4df56/about)"
+        ", CC BY 4.0"
+    )
+
+    def _run(self, **parameters):
+        parameters = {"DATASET": "anaguma", **parameters}
+        return self.alg.processAlgorithm(parameters, self.context, self.feedback)
+
+    def _assert_outputs(self, results, feature_count):
+        self.assertEqual(results["FEATURE_COUNT"], feature_count)
+        self.assertEqual(results["SOURCE_URL"], "https://example.com/FeatureServer/0")
+        self.assertEqual(results["ATTRIBUTION"], self.ANAGUMA_CREDIT)
+
+    def test_saved_features(self):
+        self._assert_outputs(self._run(OUTPUT="TEMPORARY_OUTPUT"), 1)
+
+    def test_no_saved_feature(self):
+        self.alg._open_feature_stream.return_value = []
+        self._assert_outputs(self._run(OUTPUT="TEMPORARY_OUTPUT"), 0)
+
+    def test_arcgis_layer(self):
+        self._assert_outputs(self._run(ADD_AS_ARCGIS_LAYER=True), 1)
+
+    def test_outputs_are_defined(self):
+        for name, output_type in (
+            ("FEATURE_COUNT", QgsProcessingOutputNumber),
+            ("SOURCE_URL", QgsProcessingOutputString),
+            ("ATTRIBUTION", QgsProcessingOutputString),
+        ):
+            with self.subTest(output=name):
+                self.assertIsInstance(self.alg.outputDefinition(name), output_type)
+
+
+class TestAttribution(_InitializedAlgorithmTestCase):
+    """The credit line follows the citation example of the terms of use of
+    the Biodiversity Center: the title, credit and page of the dataset."""
+
+    def test_english(self):
+        self.assertEqual(
+            self.alg._attribution(DATASETS["veg2024bk1"], None),
+            'Source: "現存植生図2024_北海道ブロック" (環境省 生物多様性センター) '
+            "(https://geoportal.env.go.jp/datasets/ceb726273cc94ccfb4fc9eab9e6d244a/about)"
+            ", CC BY 4.0",
+        )
+
+    def test_japanese(self):
+        _install_japanese(self)
+        self.assertEqual(
+            self.alg._attribution(DATASETS["veg2024bk1"], None),
+            "出典：「現存植生図2024_北海道ブロック」(環境省 生物多様性センター) "
+            "(https://geoportal.env.go.jp/datasets/ceb726273cc94ccfb4fc9eab9e6d244a/about)"
+            " CC BY 4.0",
+        )
+
+    def test_page_of_the_prefecture(self):
+        tokyo = list(PREFECTURES).index("13")
+        self.assertEqual(
+            self.alg._attribution(DATASETS["vg_50000"], tokyo),
+            'Source: "現存植生図50000_13東京都" (環境省) '
+            "(https://geoportal.env.go.jp/datasets/209f2ffe1be64ac381d49db973d57a91/about)"
+            ", CC BY 4.0",
+        )
+
+    def test_every_dataset_and_prefecture(self):
+        for key, dataset in DATASETS.items():
+            prefectures = (
+                range(len(PREFECTURES)) if dataset["has_prefecture"] else [None]
+            )
+            for pref_idx in prefectures:
+                with self.subTest(dataset=key, prefecture=pref_idx):
+                    self.assertRegex(
+                        self.alg._attribution(dataset, pref_idx),
+                        r'^Source: "[^"{}]+" \([^)]+\) '
+                        r"\(https://geoportal\.env\.go\.jp/datasets/[0-9a-f]{32}/about\)"
+                        r", CC BY 4\.0$",
+                    )
+
+
 class TestLayerLoading(_MockedServiceTestCase):
     """processAlgorithm runs in a worker thread and must not touch the project."""
 
     def test_arcgis_layer_is_handed_to_the_context(self):
         layers_before = QgsProject.instance().count()
-        layer_id = self._load_as_arcgis_layer({})
+        results = self._load_as_arcgis_layer({})
+        layer_id = results["OUTPUT"]
 
+        self.assertEqual(set(results), {"OUTPUT", "FEATURE_COUNT", "SOURCE_URL"})
         self.assertEqual(QgsProject.instance().count(), layers_before)
         self.assertIs(
             self.context.temporaryLayerStore().mapLayer(layer_id), self.source
@@ -883,24 +1272,25 @@ class TestLayerLoading(_MockedServiceTestCase):
         )
 
         layers_before = QgsProject.instance().count()
-        dest_id = self._save_to_file({"OUTPUT": output})
+        results = self._save_to_file({"OUTPUT": output})
 
         self.assertEqual(QgsProject.instance().count(), layers_before)
-        details = self.context.layerToLoadOnCompletionDetails(dest_id)
+        self.assertEqual(results["STYLE"], qml_path)
+        details = self.context.layerToLoadOnCompletionDetails(results["OUTPUT"])
         self.assertEqual(details.name, "test")
         self.assertIsInstance(details.postProcessor(), _StylePostProcessor)
         self.assertEqual(details.postProcessor().qml_path, qml_path)
 
-    def test_unregistered_output_is_not_loaded(self):
-        dest_id = self._save_to_file({"OUTPUT": "TEMPORARY_OUTPUT"})
+    def test_unregistered_output_is_not_loaded_but_gets_a_style(self):
+        self.alg._save_style_qml.return_value = "/tmp/style.qml"
+        results = self._save_to_file({"OUTPUT": "TEMPORARY_OUTPUT"})
 
-        self.assertFalse(self.context.willLoadLayerOnCompletion(dest_id))
-        self.alg._save_style_qml.assert_not_called()
+        self.assertFalse(self.context.willLoadLayerOnCompletion(results["OUTPUT"]))
+        self.assertEqual(results["STYLE"], "/tmp/style.qml")
 
 
-class TestStyleInOutput(_MockedServiceTestCase):
-    """A .qml next to a GeoPackage is shared by all of its tables, so the style
-    must be stored in the table itself."""
+class _SavedStyleTestCase(_MockedServiceTestCase):
+    """Saves the style of the stand-in service layer for real."""
 
     def setUp(self):
         super().setUp()
@@ -920,6 +1310,11 @@ class TestStyleInOutput(_MockedServiceTestCase):
     def _save(self, output, color):
         self.source.renderer().symbol().setColor(color)
         return self._save_to_file({"OUTPUT": output})
+
+
+class TestStyleInOutput(_SavedStyleTestCase):
+    """A .qml next to a GeoPackage is shared by all of its tables, so the style
+    must be stored in the table itself."""
 
     @staticmethod
     def _reopened_color(source):
@@ -944,30 +1339,77 @@ class TestStyleInOutput(_MockedServiceTestCase):
         self.assertEqual(self._qml_files(), [])
         self.feedback.reportError.assert_not_called()
 
-    def test_temporary_style_file_is_removed(self):
-        self._save(os.path.join(self.out_dir, "out.gpkg"), QColor(255, 0, 0))
+    def test_style_of_a_geopackage_is_returned_from_the_temporary_folder(self):
+        results = self._save(os.path.join(self.out_dir, "out.gpkg"), QColor(255, 0, 0))
 
-        self.assertEqual(len(self.style_files), 1)
-        self.assertFalse(os.path.exists(self.style_files[0]))
+        self.assertEqual(self.style_files, [results["STYLE"]])
+        self.assertTrue(os.path.exists(results["STYLE"]))
+        self.assertEqual(self._qml_files(), [])
 
     def test_loaded_geopackage_output_gets_the_style(self):
         gpkg = os.path.join(self.out_dir, "out.gpkg")
         output = QgsProcessingOutputLayerDefinition(gpkg, QgsProject.instance())
-        dest_id = self._save(output, QColor(1, 2, 3))
+        results = self._save(output, QColor(1, 2, 3))
 
-        details = self.context.layerToLoadOnCompletionDetails(dest_id)
+        details = self.context.layerToLoadOnCompletionDetails(results["OUTPUT"])
         loaded = QgsVectorLayer("Point?crs=EPSG:4326", "loaded", "memory")
         details.postProcessor().postProcessLayer(loaded, self.context, self.feedback)
         self.assertEqual(loaded.renderer().symbol().color(), QColor(1, 2, 3))
-        self.assertFalse(os.path.exists(details.postProcessor().qml_path))
+        # Still there for the caller, which gets it as STYLE
+        self.assertEqual(details.postProcessor().qml_path, results["STYLE"])
+        self.assertTrue(os.path.exists(results["STYLE"]))
         self.assertEqual(self._qml_files(), [])
 
     def test_other_formats_keep_the_style_next_to_the_file(self):
         shp = os.path.join(self.out_dir, "out.shp")
-        self._save(shp, QColor(0, 128, 0))
+        results = self._save(shp, QColor(0, 128, 0))
 
         self.assertEqual(self._qml_files(), ["out.qml"])
+        self.assertEqual(results["STYLE"], os.path.join(self.out_dir, "out.qml"))
         self.assertEqual(self._reopened_color(shp), QColor(0, 128, 0))
+
+
+class TestStyleOutput(_SavedStyleTestCase):
+    """processing.run() and Mapsuke open OUTPUT without its saved style: they
+    apply STYLE themselves."""
+
+    COLOR = QColor(1, 2, 3)
+    ANAGUMA = list(DATASETS).index("anaguma")
+
+    def _assert_style_applies(self, results):
+        layer = QgsProcessingUtils.mapLayerFromString(results["OUTPUT"], self.context)
+        self.assertIsNotNone(layer)
+        self.assertNotEqual(layer.renderer().symbol().color(), self.COLOR)
+
+        message, ok = layer.loadNamedStyle(results["STYLE"])
+        self.assertTrue(ok, message)
+        self.assertEqual(layer.renderer().symbol().color(), self.COLOR)
+
+    def test_temporary_layer(self):
+        self._assert_style_applies(self._save("TEMPORARY_OUTPUT", self.COLOR))
+
+    def test_geopackage(self):
+        gpkg = os.path.join(self.out_dir, "out.gpkg")
+        self._assert_style_applies(self._save(gpkg, self.COLOR))
+
+    def test_process_algorithm_returns_the_style(self):
+        self.source.renderer().symbol().setColor(self.COLOR)
+        parameters = {"CATEGORY": self.ANAGUMA, "OUTPUT": "TEMPORARY_OUTPUT"}
+        results = self.alg.processAlgorithm(parameters, self.context, self.feedback)
+
+        self.assertIn("STYLE", results)
+        self._assert_style_applies(results)
+
+    def test_arcgis_layer_has_no_style_output(self):
+        parameters = {"CATEGORY": self.ANAGUMA, "ADD_AS_ARCGIS_LAYER": True}
+        results = self.alg.processAlgorithm(parameters, self.context, self.feedback)
+
+        self.assertNotIn("STYLE", results)
+
+    def test_style_is_an_output_of_the_algorithm(self):
+        self.assertIsInstance(
+            self.alg.outputDefinition("STYLE"), QgsProcessingOutputFile
+        )
 
 
 class TestSaveStyleInOutput(unittest.TestCase):
@@ -1045,13 +1487,14 @@ class TestStylePostProcessor(unittest.TestCase):
         )
         self.feedback.pushWarning.assert_called_once()
 
-    def test_removes_temporary_style_after_use(self):
+    def test_keeps_the_style_file(self):
+        # Also returned as STYLE, for callers that load the output themselves
         self.layer.saveNamedStyle(self.qml_path)
 
-        _StylePostProcessor(self.qml_path, remove_after=True).postProcessLayer(
+        _StylePostProcessor(self.qml_path).postProcessLayer(
             self.layer, None, self.feedback
         )
-        self.assertFalse(os.path.exists(self.qml_path))
+        self.assertTrue(os.path.exists(self.qml_path))
 
 
 if __name__ == "__main__":

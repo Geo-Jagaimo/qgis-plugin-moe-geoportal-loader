@@ -150,6 +150,32 @@ class TestDatasets(unittest.TestCase):
         scripts must keep loading the same datasets"""
         self.assertEqual(list(DATASETS)[: len(PUBLISHED_IDS)], PUBLISHED_IDS)
 
+    def test_every_dataset_has_what_its_credit_line_needs(self):
+        """The title, credit and ID of the page of the dataset on MOE GeoPortal"""
+        for dataset_key, dataset in DATASETS.items():
+            with self.subTest(dataset=dataset_key):
+                self.assertTrue(dataset["title"])
+                self.assertTrue(dataset["credit"])
+                if dataset["has_prefecture"]:
+                    # One page per prefecture
+                    self.assertIn("{pref_code}", dataset["title"])
+                    self.assertIn("{prefecture}", dataset["title"])
+                    self.assertEqual(list(dataset["item_ids"]), list(PREFECTURES))
+                    item_ids = dataset["item_ids"].values()
+                else:
+                    item_ids = [dataset["item_id"]]
+                for item_id in item_ids:
+                    self.assertRegex(item_id, r"^[0-9a-f]{32}$")
+
+    def test_item_ids_unique(self):
+        """Every dataset, and prefecture, has its own page"""
+        item_ids = []
+        for dataset in DATASETS.values():
+            item_ids.extend(dataset.get("item_ids", {}).values())
+            if "item_id" in dataset:
+                item_ids.append(dataset["item_id"])
+        self.assertEqual(len(item_ids), len(set(item_ids)))
+
     def test_dataset_style_files_exist(self):
         """Verify that the style file of each dataset is bundled"""
         styles_dir = os.path.join(

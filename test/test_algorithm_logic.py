@@ -18,6 +18,8 @@ from qgis.core import (
     QgsProcessingException,
     QgsProcessingOutputFile,
     QgsProcessingOutputLayerDefinition,
+    QgsProcessingOutputNumber,
+    QgsProcessingOutputString,
     QgsProcessingParameterExtent,
     QgsProcessingUtils,
     QgsProject,
@@ -1159,6 +1161,90 @@ class TestServiceUrl(_MockedServiceTestCase):
         self.assertEqual(details.name, "北海道_現存植生図（1/50,000）")
 
 
+class TestResultOutputs(_MockedServiceTestCase):
+    """Both modes tell how many features were loaded, from where, and how to
+    credit them."""
+
+    ANAGUMA_CREDIT = (
+        'Source: "中大型哺乳類分布調査（アナグマ）" (環境省) '
+        "(https://geoportal.env.go.jp/datasets/01ca18d97eca4ca0863b677fffb4df56/about)"
+        ", CC BY 4.0"
+    )
+
+    def _run(self, **parameters):
+        parameters = {"DATASET": "anaguma", **parameters}
+        return self.alg.processAlgorithm(parameters, self.context, self.feedback)
+
+    def _assert_outputs(self, results, feature_count):
+        self.assertEqual(results["FEATURE_COUNT"], feature_count)
+        self.assertEqual(results["SOURCE_URL"], "https://example.com/FeatureServer/0")
+        self.assertEqual(results["ATTRIBUTION"], self.ANAGUMA_CREDIT)
+
+    def test_saved_features(self):
+        self._assert_outputs(self._run(OUTPUT="TEMPORARY_OUTPUT"), 1)
+
+    def test_no_saved_feature(self):
+        self.alg._open_feature_stream.return_value = []
+        self._assert_outputs(self._run(OUTPUT="TEMPORARY_OUTPUT"), 0)
+
+    def test_arcgis_layer(self):
+        self._assert_outputs(self._run(ADD_AS_ARCGIS_LAYER=True), 1)
+
+    def test_outputs_are_defined(self):
+        for name, output_type in (
+            ("FEATURE_COUNT", QgsProcessingOutputNumber),
+            ("SOURCE_URL", QgsProcessingOutputString),
+            ("ATTRIBUTION", QgsProcessingOutputString),
+        ):
+            with self.subTest(output=name):
+                self.assertIsInstance(self.alg.outputDefinition(name), output_type)
+
+
+class TestAttribution(_InitializedAlgorithmTestCase):
+    """The credit line follows the citation example of the terms of use of
+    the Biodiversity Center: the title, credit and page of the dataset."""
+
+    def test_english(self):
+        self.assertEqual(
+            self.alg._attribution(DATASETS["veg2024bk1"], None),
+            'Source: "現存植生図2024_北海道ブロック" (環境省 生物多様性センター) '
+            "(https://geoportal.env.go.jp/datasets/ceb726273cc94ccfb4fc9eab9e6d244a/about)"
+            ", CC BY 4.0",
+        )
+
+    def test_japanese(self):
+        _install_japanese(self)
+        self.assertEqual(
+            self.alg._attribution(DATASETS["veg2024bk1"], None),
+            "出典：「現存植生図2024_北海道ブロック」(環境省 生物多様性センター) "
+            "(https://geoportal.env.go.jp/datasets/ceb726273cc94ccfb4fc9eab9e6d244a/about)"
+            " CC BY 4.0",
+        )
+
+    def test_page_of_the_prefecture(self):
+        tokyo = list(PREFECTURES).index("13")
+        self.assertEqual(
+            self.alg._attribution(DATASETS["vg_50000"], tokyo),
+            'Source: "現存植生図50000_13東京都" (環境省) '
+            "(https://geoportal.env.go.jp/datasets/209f2ffe1be64ac381d49db973d57a91/about)"
+            ", CC BY 4.0",
+        )
+
+    def test_every_dataset_and_prefecture(self):
+        for key, dataset in DATASETS.items():
+            prefectures = (
+                range(len(PREFECTURES)) if dataset["has_prefecture"] else [None]
+            )
+            for pref_idx in prefectures:
+                with self.subTest(dataset=key, prefecture=pref_idx):
+                    self.assertRegex(
+                        self.alg._attribution(dataset, pref_idx),
+                        r'^Source: "[^"{}]+" \([^)]+\) '
+                        r"\(https://geoportal\.env\.go\.jp/datasets/[0-9a-f]{32}/about\)"
+                        r", CC BY 4\.0$",
+                    )
+
+
 class TestLayerLoading(_MockedServiceTestCase):
     """processAlgorithm runs in a worker thread and must not touch the project."""
 
@@ -1167,7 +1253,7 @@ class TestLayerLoading(_MockedServiceTestCase):
         results = self._load_as_arcgis_layer({})
         layer_id = results["OUTPUT"]
 
-        self.assertEqual(results, {"OUTPUT": layer_id})
+        self.assertEqual(set(results), {"OUTPUT", "FEATURE_COUNT", "SOURCE_URL"})
         self.assertEqual(QgsProject.instance().count(), layers_before)
         self.assertIs(
             self.context.temporaryLayerStore().mapLayer(layer_id), self.source
@@ -1311,14 +1397,14 @@ class TestStyleOutput(_SavedStyleTestCase):
         parameters = {"CATEGORY": self.ANAGUMA, "OUTPUT": "TEMPORARY_OUTPUT"}
         results = self.alg.processAlgorithm(parameters, self.context, self.feedback)
 
-        self.assertEqual(set(results), {"OUTPUT", "STYLE"})
+        self.assertIn("STYLE", results)
         self._assert_style_applies(results)
 
     def test_arcgis_layer_has_no_style_output(self):
         parameters = {"CATEGORY": self.ANAGUMA, "ADD_AS_ARCGIS_LAYER": True}
         results = self.alg.processAlgorithm(parameters, self.context, self.feedback)
 
-        self.assertEqual(set(results), {"OUTPUT"})
+        self.assertNotIn("STYLE", results)
 
     def test_style_is_an_output_of_the_algorithm(self):
         self.assertIsInstance(

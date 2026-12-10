@@ -16,6 +16,8 @@ from qgis.core import (
     QgsProcessingException,
     QgsProcessingLayerPostProcessorInterface,
     QgsProcessingOutputFile,
+    QgsProcessingOutputNumber,
+    QgsProcessingOutputString,
     QgsProcessingParameterBoolean,
     QgsProcessingParameterCrs,
     QgsProcessingParameterEnum,
@@ -78,6 +80,9 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
     ADD_AS_ARCGIS_LAYER = "ADD_AS_ARCGIS_LAYER"
     OUTPUT = "OUTPUT"
     STYLE = "STYLE"
+    FEATURE_COUNT = "FEATURE_COUNT"
+    SOURCE_URL = "SOURCE_URL"
+    ATTRIBUTION = "ATTRIBUTION"
 
     def initAlgorithm(self, config=None):
         self._dataset_mapping = []
@@ -208,6 +213,15 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
         # Callers such as processing.run() open OUTPUT without the style saved
         # with it: they apply this file themselves
         self.addOutput(QgsProcessingOutputFile(self.STYLE, self.tr("Style file")))
+        self.addOutput(
+            QgsProcessingOutputNumber(self.FEATURE_COUNT, self.tr("Number of features"))
+        )
+        self.addOutput(
+            QgsProcessingOutputString(self.SOURCE_URL, self.tr("Source URL"))
+        )
+        self.addOutput(
+            QgsProcessingOutputString(self.ATTRIBUTION, self.tr("Credit line"))
+        )
 
     def _add_parameter(self, definition, help_text, advanced=False):
         definition.setHelp(help_text)
@@ -304,7 +318,7 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
         )
 
         if add_as_arcgis_layer:
-            return self._load_as_arcgis_layer(
+            results = self._load_as_arcgis_layer(
                 url,
                 dataset,
                 has_prefecture,
@@ -313,21 +327,39 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
                 context,
                 feedback,
             )
-
-        if not parameters.get(self.OUTPUT):
-            raise QgsProcessingException(
-                self.tr("Please specify the save location for the output layer.")
+        else:
+            if not parameters.get(self.OUTPUT):
+                raise QgsProcessingException(
+                    self.tr("Please specify the save location for the output layer.")
+                )
+            results = self._save_to_file(
+                url,
+                parameters,
+                context,
+                feedback,
+                dataset=dataset,
+                dataset_key=dataset_key,
+                has_prefecture=has_prefecture,
+                pref_idx=pref_idx,
             )
 
-        return self._save_to_file(
-            url,
-            parameters,
-            context,
-            feedback,
-            dataset=dataset,
-            dataset_key=dataset_key,
-            has_prefecture=has_prefecture,
-            pref_idx=pref_idx,
+        results[self.ATTRIBUTION] = self._attribution(dataset, pref_idx)
+        return results
+
+    def _attribution(self, dataset, pref_idx):
+        """The credit line, as the terms of use of the Biodiversity Center,
+        which the license of every dataset refers to, ask for it."""
+        title = dataset["title"]
+        if pref_idx is None:
+            item_id = dataset["item_id"]
+        else:
+            pref_code = list(PREFECTURES)[pref_idx]
+            item_id = dataset["item_ids"][pref_code]
+            title = title.format(pref_code=pref_code, prefecture=PREFECTURES[pref_code])
+        return self.tr('Source: "{title}" ({credit}) ({url}), CC BY 4.0').format(
+            title=title,
+            credit=dataset["credit"],
+            url=f"https://geoportal.env.go.jp/datasets/{item_id}/about",
         )
 
     def _fetch_json(self, url, feedback, error_context):
@@ -502,7 +534,11 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
         )
         feedback.pushInfo(f"Successfully loaded layer: {layer_name}")
         # The layer has the style of the service: no STYLE
-        return {self.OUTPUT: vector_layer.id()}
+        return {
+            self.OUTPUT: vector_layer.id(),
+            self.FEATURE_COUNT: vector_layer.featureCount(),
+            self.SOURCE_URL: layer_url,
+        }
 
     def _save_to_file(
         self,
@@ -628,7 +664,12 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
             details.name = layer_name
             if qml_path:
                 details.setPostProcessor(_StylePostProcessor(qml_path))
-        return {self.OUTPUT: dest_id, self.STYLE: qml_path}
+        return {
+            self.OUTPUT: dest_id,
+            self.STYLE: qml_path,
+            self.FEATURE_COUNT: processed,
+            self.SOURCE_URL: layer_url,
+        }
 
     def _open_style_storing_output(self, dest_id):
         """The output layer if its format can store styles, as GeoPackage can."""
@@ -770,6 +811,12 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
                 '{"DATASET": "vg_50000", "PREFECTURE_CODE": "13"} for the '
                 "1/50,000 vegetation map of Tokyo: CATEGORY and PREFECTURE take "
                 "positions in their lists."
+            ),
+            self.tr(
+                "FEATURE_COUNT is the number of features, SOURCE_URL the URL of "
+                "the layer of the service and ATTRIBUTION the credit line to show "
+                "with the data. If you edit or process the data, also state that "
+                "and who did it, as the terms of use require."
             ),
         ]
         return "\n".join(paragraphs)

@@ -619,18 +619,38 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
         return None
 
     def shortHelpString(self):
-        return self.tr(
-            'This is a plugin to directly load data from the "<a href="https://geoportal.env.go.jp/">Environmental GeoPortal</a>," a geospatial information portal site provided by the Ministry of the Environment, into QGIS.\n'
-            "When you select the dataset and output destination, the file and style settings are automatically saved.\n"
-            "If you specify an extent to load, such as a rectangle drawn on the map canvas or the extent of a layer, only the features intersecting it are downloaded.\n"
-            "If necessary, it can be loaded as an ArcGIS Feature Service layer."
-        )
+        paragraphs = [
+            self.tr(
+                "Vegetation, mammal, bear, coral and seagrass maps of Japan, "
+                'downloaded from <a href="https://geoportal.env.go.jp/">MOE GeoPortal</a>, '
+                "the geospatial information portal site of the Ministry of the "
+                "Environment (CC BY 4.0)."
+            ),
+            self.tr(
+                "Datasets: the 1/50,000 vegetation maps by prefecture, the 2024 "
+                "vegetation maps by block, the vegetation overview map of the "
+                "Northern Territories, the distribution maps of badgers, foxes "
+                "and raccoon dogs, the national distribution meshes of bears, "
+                "the coral maps of the 4th and 5th surveys and the seagrass and "
+                "seaweed bed maps of the 4th and 5th surveys."
+            ),
+            self.tr(
+                "The features are saved to the output with their style. If you "
+                "specify an extent to load, such as a rectangle drawn on the map "
+                "canvas or the extent of a layer, only the features intersecting "
+                "it are downloaded. If necessary, the data can be added as an "
+                "ArcGIS Feature Service layer instead."
+            ),
+        ]
+        return "\n".join(paragraphs)
 
     def name(self):
         return "moe_geoportal_loader"
 
     def displayName(self):
-        return self.tr("Load the data from Environmental GeoPortal")
+        return self.tr(
+            "Load MOE GeoPortal data (vegetation, mammals, corals, seagrass beds)"
+        )
 
     def group(self):
         return None

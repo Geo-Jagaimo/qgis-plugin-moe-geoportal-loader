@@ -1,7 +1,9 @@
 import os
+import re
 import shutil
 import tempfile
 import unittest
+from html import unescape
 from unittest.mock import MagicMock, patch
 
 from qgis.core import (
@@ -21,12 +23,15 @@ from qgis.core import (
     QgsReferencedRectangle,
     QgsVectorLayer,
 )
+from qgis.PyQt.QtCore import QCoreApplication, QTranslator
 from qgis.PyQt.QtGui import QColor
 from qgis.testing import start_app
 
 from data_loader.algorithm import MOELoaderAlgorithm, _StylePostProcessor
 from data_loader.settings_datasets import DATASETS
 from data_loader.settings_prefecture import PREFECTURES
+
+QM_JA = os.path.join(os.path.dirname(__file__), "..", "i18n", "data_loader_ja.qm")
 
 
 class TestExtractOutputPath(unittest.TestCase):
@@ -510,6 +515,70 @@ class TestAlgorithmIdentity(unittest.TestCase):
         help_str = self.alg.shortHelpString()
         self.assertIsInstance(help_str, str)
         self.assertIn("geoportal", help_str.lower())
+
+
+def _tool_list_text(text):
+    """The text as Mapsuke's tool list shows it: without tags and entities,
+    and with each run of whitespace as one space."""
+    return " ".join(unescape(re.sub(r"<[^>]+>", " ", text)).split())
+
+
+class TestToolListEntry(unittest.TestCase):
+    """Tool lists such as Mapsuke's show the display name and only the first
+    48 characters of the help: both must tell the kinds of data."""
+
+    HELP_LENGTH = 48
+
+    @classmethod
+    def setUpClass(cls):
+        start_app()
+
+    def setUp(self):
+        self.alg = MOELoaderAlgorithm()
+
+    def _install_japanese(self):
+        translator = QTranslator()
+        self.assertTrue(translator.load(QM_JA))
+        QCoreApplication.installTranslator(translator)
+        self.addCleanup(QCoreApplication.removeTranslator, translator)
+
+    def _assert_kinds(self, kinds):
+        name = _tool_list_text(self.alg.displayName())
+        help_text = _tool_list_text(self.alg.shortHelpString())[: self.HELP_LENGTH]
+        for kind in kinds["name"]:
+            with self.subTest(name=name, kind=kind):
+                self.assertIn(kind, name.lower())
+        for kind in kinds["help"]:
+            with self.subTest(help=help_text, kind=kind):
+                self.assertIn(kind, help_text.lower())
+
+    def test_english(self):
+        self.assertIn("MOE GeoPortal", self.alg.displayName())
+        self._assert_kinds(
+            {
+                "name": ["vegetation", "mammals", "corals", "seagrass"],
+                "help": ["vegetation", "mammal", "bear", "coral", "seagrass"],
+            }
+        )
+
+    def test_japanese(self):
+        self._install_japanese()
+        self.assertIn("環境ジオポータル", self.alg.displayName())
+        self._assert_kinds(
+            {
+                "name": ["植生図", "哺乳類", "サンゴ", "藻場"],
+                "help": ["植生図", "哺乳類", "クマ", "サンゴ", "藻場"],
+            }
+        )
+
+    def test_every_paragraph_is_translated(self):
+        english = self.alg.shortHelpString().split("\n")
+        self._install_japanese()
+        japanese = self.alg.shortHelpString().split("\n")
+        self.assertEqual(len(japanese), len(english))
+        for source, translation in zip(english, japanese):
+            with self.subTest(paragraph=source):
+                self.assertNotEqual(translation, source)
 
 
 class TestGetBundledQml(unittest.TestCase):

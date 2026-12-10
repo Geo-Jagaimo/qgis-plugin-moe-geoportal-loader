@@ -16,8 +16,10 @@ from qgis.core import (
     QgsPointXY,
     QgsProcessingContext,
     QgsProcessingException,
+    QgsProcessingOutputFile,
     QgsProcessingOutputLayerDefinition,
     QgsProcessingParameterExtent,
+    QgsProcessingUtils,
     QgsProject,
     QgsRectangle,
     QgsReferencedRectangle,
@@ -632,6 +634,18 @@ class TestSaveStyleQml(unittest.TestCase):
         self.assertTrue(os.path.exists(qml_path))
         self.feedback.reportError.assert_not_called()
 
+    def test_saves_other_styles_in_the_processing_temporary_folder(self):
+        qml_path = self.alg._save_style_qml(
+            self.layer, "", "anaguma", False, self.feedback
+        )
+        self.assertTrue(os.path.exists(qml_path))
+        self.assertEqual(os.path.basename(qml_path), "anaguma.qml")
+        self.assertTrue(
+            os.path.realpath(qml_path).startswith(
+                os.path.realpath(QgsProcessingUtils.tempFolder())
+            )
+        )
+
     def test_reports_style_that_could_not_be_saved(self):
         output_path = os.path.join(tempfile.gettempdir(), "no_such_dir_xyz", "out.gpkg")
 
@@ -773,8 +787,8 @@ class TestOutputCrs(_MockedServiceTestCase):
     """The CRS parameter must reproject saved features, never relabel them."""
 
     def _save(self, crs):
-        dest_id = self._save_to_file({"CRS": crs, "OUTPUT": "TEMPORARY_OUTPUT"})
-        return self.context.temporaryLayerStore().mapLayer(dest_id)
+        results = self._save_to_file({"CRS": crs, "OUTPUT": "TEMPORARY_OUTPUT"})
+        return self.context.temporaryLayerStore().mapLayer(results["OUTPUT"])
 
     @staticmethod
     def _first_point(layer):
@@ -932,8 +946,10 @@ class TestLayerLoading(_MockedServiceTestCase):
 
     def test_arcgis_layer_is_handed_to_the_context(self):
         layers_before = QgsProject.instance().count()
-        layer_id = self._load_as_arcgis_layer({})
+        results = self._load_as_arcgis_layer({})
+        layer_id = results["OUTPUT"]
 
+        self.assertEqual(results, {"OUTPUT": layer_id})
         self.assertEqual(QgsProject.instance().count(), layers_before)
         self.assertIs(
             self.context.temporaryLayerStore().mapLayer(layer_id), self.source
@@ -952,24 +968,25 @@ class TestLayerLoading(_MockedServiceTestCase):
         )
 
         layers_before = QgsProject.instance().count()
-        dest_id = self._save_to_file({"OUTPUT": output})
+        results = self._save_to_file({"OUTPUT": output})
 
         self.assertEqual(QgsProject.instance().count(), layers_before)
-        details = self.context.layerToLoadOnCompletionDetails(dest_id)
+        self.assertEqual(results["STYLE"], qml_path)
+        details = self.context.layerToLoadOnCompletionDetails(results["OUTPUT"])
         self.assertEqual(details.name, "test")
         self.assertIsInstance(details.postProcessor(), _StylePostProcessor)
         self.assertEqual(details.postProcessor().qml_path, qml_path)
 
-    def test_unregistered_output_is_not_loaded(self):
-        dest_id = self._save_to_file({"OUTPUT": "TEMPORARY_OUTPUT"})
+    def test_unregistered_output_is_not_loaded_but_gets_a_style(self):
+        self.alg._save_style_qml.return_value = "/tmp/style.qml"
+        results = self._save_to_file({"OUTPUT": "TEMPORARY_OUTPUT"})
 
-        self.assertFalse(self.context.willLoadLayerOnCompletion(dest_id))
-        self.alg._save_style_qml.assert_not_called()
+        self.assertFalse(self.context.willLoadLayerOnCompletion(results["OUTPUT"]))
+        self.assertEqual(results["STYLE"], "/tmp/style.qml")
 
 
-class TestStyleInOutput(_MockedServiceTestCase):
-    """A .qml next to a GeoPackage is shared by all of its tables, so the style
-    must be stored in the table itself."""
+class _SavedStyleTestCase(_MockedServiceTestCase):
+    """Saves the style of the stand-in service layer for real."""
 
     def setUp(self):
         super().setUp()
@@ -989,6 +1006,11 @@ class TestStyleInOutput(_MockedServiceTestCase):
     def _save(self, output, color):
         self.source.renderer().symbol().setColor(color)
         return self._save_to_file({"OUTPUT": output})
+
+
+class TestStyleInOutput(_SavedStyleTestCase):
+    """A .qml next to a GeoPackage is shared by all of its tables, so the style
+    must be stored in the table itself."""
 
     @staticmethod
     def _reopened_color(source):
@@ -1013,30 +1035,77 @@ class TestStyleInOutput(_MockedServiceTestCase):
         self.assertEqual(self._qml_files(), [])
         self.feedback.reportError.assert_not_called()
 
-    def test_temporary_style_file_is_removed(self):
-        self._save(os.path.join(self.out_dir, "out.gpkg"), QColor(255, 0, 0))
+    def test_style_of_a_geopackage_is_returned_from_the_temporary_folder(self):
+        results = self._save(os.path.join(self.out_dir, "out.gpkg"), QColor(255, 0, 0))
 
-        self.assertEqual(len(self.style_files), 1)
-        self.assertFalse(os.path.exists(self.style_files[0]))
+        self.assertEqual(self.style_files, [results["STYLE"]])
+        self.assertTrue(os.path.exists(results["STYLE"]))
+        self.assertEqual(self._qml_files(), [])
 
     def test_loaded_geopackage_output_gets_the_style(self):
         gpkg = os.path.join(self.out_dir, "out.gpkg")
         output = QgsProcessingOutputLayerDefinition(gpkg, QgsProject.instance())
-        dest_id = self._save(output, QColor(1, 2, 3))
+        results = self._save(output, QColor(1, 2, 3))
 
-        details = self.context.layerToLoadOnCompletionDetails(dest_id)
+        details = self.context.layerToLoadOnCompletionDetails(results["OUTPUT"])
         loaded = QgsVectorLayer("Point?crs=EPSG:4326", "loaded", "memory")
         details.postProcessor().postProcessLayer(loaded, self.context, self.feedback)
         self.assertEqual(loaded.renderer().symbol().color(), QColor(1, 2, 3))
-        self.assertFalse(os.path.exists(details.postProcessor().qml_path))
+        # Still there for the caller, which gets it as STYLE
+        self.assertEqual(details.postProcessor().qml_path, results["STYLE"])
+        self.assertTrue(os.path.exists(results["STYLE"]))
         self.assertEqual(self._qml_files(), [])
 
     def test_other_formats_keep_the_style_next_to_the_file(self):
         shp = os.path.join(self.out_dir, "out.shp")
-        self._save(shp, QColor(0, 128, 0))
+        results = self._save(shp, QColor(0, 128, 0))
 
         self.assertEqual(self._qml_files(), ["out.qml"])
+        self.assertEqual(results["STYLE"], os.path.join(self.out_dir, "out.qml"))
         self.assertEqual(self._reopened_color(shp), QColor(0, 128, 0))
+
+
+class TestStyleOutput(_SavedStyleTestCase):
+    """processing.run() and Mapsuke open OUTPUT without its saved style: they
+    apply STYLE themselves."""
+
+    COLOR = QColor(1, 2, 3)
+    ANAGUMA = list(DATASETS).index("anaguma")
+
+    def _assert_style_applies(self, results):
+        layer = QgsProcessingUtils.mapLayerFromString(results["OUTPUT"], self.context)
+        self.assertIsNotNone(layer)
+        self.assertNotEqual(layer.renderer().symbol().color(), self.COLOR)
+
+        message, ok = layer.loadNamedStyle(results["STYLE"])
+        self.assertTrue(ok, message)
+        self.assertEqual(layer.renderer().symbol().color(), self.COLOR)
+
+    def test_temporary_layer(self):
+        self._assert_style_applies(self._save("TEMPORARY_OUTPUT", self.COLOR))
+
+    def test_geopackage(self):
+        gpkg = os.path.join(self.out_dir, "out.gpkg")
+        self._assert_style_applies(self._save(gpkg, self.COLOR))
+
+    def test_process_algorithm_returns_the_style(self):
+        self.source.renderer().symbol().setColor(self.COLOR)
+        parameters = {"CATEGORY": self.ANAGUMA, "OUTPUT": "TEMPORARY_OUTPUT"}
+        results = self.alg.processAlgorithm(parameters, self.context, self.feedback)
+
+        self.assertEqual(set(results), {"OUTPUT", "STYLE"})
+        self._assert_style_applies(results)
+
+    def test_arcgis_layer_has_no_style_output(self):
+        parameters = {"CATEGORY": self.ANAGUMA, "ADD_AS_ARCGIS_LAYER": True}
+        results = self.alg.processAlgorithm(parameters, self.context, self.feedback)
+
+        self.assertEqual(set(results), {"OUTPUT"})
+
+    def test_style_is_an_output_of_the_algorithm(self):
+        self.assertIsInstance(
+            self.alg.outputDefinition("STYLE"), QgsProcessingOutputFile
+        )
 
 
 class TestSaveStyleInOutput(unittest.TestCase):
@@ -1114,13 +1183,14 @@ class TestStylePostProcessor(unittest.TestCase):
         )
         self.feedback.pushWarning.assert_called_once()
 
-    def test_removes_temporary_style_after_use(self):
+    def test_keeps_the_style_file(self):
+        # Also returned as STYLE, for callers that load the output themselves
         self.layer.saveNamedStyle(self.qml_path)
 
-        _StylePostProcessor(self.qml_path, remove_after=True).postProcessLayer(
+        _StylePostProcessor(self.qml_path).postProcessLayer(
             self.layer, None, self.feedback
         )
-        self.assertFalse(os.path.exists(self.qml_path))
+        self.assertTrue(os.path.exists(self.qml_path))
 
 
 if __name__ == "__main__":

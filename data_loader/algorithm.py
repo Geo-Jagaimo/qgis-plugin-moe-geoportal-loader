@@ -1,7 +1,6 @@
 import contextlib
 import os
 import re
-import tempfile
 
 from qgis.core import (
     Qgis,
@@ -16,11 +15,13 @@ from qgis.core import (
     QgsProcessingContext,
     QgsProcessingException,
     QgsProcessingLayerPostProcessorInterface,
+    QgsProcessingOutputFile,
     QgsProcessingParameterBoolean,
     QgsProcessingParameterCrs,
     QgsProcessingParameterEnum,
     QgsProcessingParameterExtent,
     QgsProcessingParameterFeatureSink,
+    QgsProcessingUtils,
     QgsVectorLayer,
 )
 from qgis.PyQt.QtCore import QCoreApplication
@@ -34,10 +35,9 @@ from .settings_prefecture import PREFECTURE_NAMES_EN, PREFECTURES
 class _StylePostProcessor(QgsProcessingLayerPostProcessorInterface):
     _instance = None
 
-    def __init__(self, qml_path, remove_after=False):
+    def __init__(self, qml_path):
         super().__init__()
         self.qml_path = qml_path
-        self.remove_after = remove_after
         _StylePostProcessor._instance = self
 
     def postProcessLayer(self, layer, context, feedback):
@@ -49,9 +49,6 @@ class _StylePostProcessor(QgsProcessingLayerPostProcessorInterface):
             feedback.pushInfo(f"Applied style to layer: {layer.name()}")
         else:
             feedback.pushWarning(f"Failed to apply style: {message}")
-        if self.remove_after:
-            with contextlib.suppress(OSError):
-                os.remove(self.qml_path)
 
 
 class MOELoaderAlgorithm(QgsProcessingAlgorithm):
@@ -62,6 +59,7 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
     CRS = "CRS"
     ADD_AS_ARCGIS_LAYER = "ADD_AS_ARCGIS_LAYER"
     OUTPUT = "OUTPUT"
+    STYLE = "STYLE"
 
     def initAlgorithm(self, config=None):
         self._dataset_mapping = []
@@ -131,6 +129,10 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
             )
         )
 
+        # Callers such as processing.run() open OUTPUT without the style saved
+        # with it: they apply this file themselves
+        self.addOutput(QgsProcessingOutputFile(self.STYLE, self.tr("Style file")))
+
     def checkParameterValues(self, parameters, context):
         dataset_idx = self.parameterAsEnum(parameters, self.CATEGORY, context)
         _, has_prefecture = self._dataset_mapping[dataset_idx]
@@ -179,7 +181,7 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
         )
 
         if add_as_arcgis_layer:
-            layer_id = self._load_as_arcgis_layer(
+            return self._load_as_arcgis_layer(
                 url,
                 dataset,
                 has_prefecture,
@@ -188,14 +190,13 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
                 context,
                 feedback,
             )
-            return {"OUTPUT": layer_id}
 
         if not parameters.get(self.OUTPUT):
             raise QgsProcessingException(
                 self.tr("Please specify the save location for the output layer.")
             )
 
-        file_output = self._save_to_file(
+        return self._save_to_file(
             url,
             parameters,
             context,
@@ -205,7 +206,6 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
             has_prefecture=has_prefecture,
             pref_idx=pref_idx if has_prefecture else None,
         )
-        return {"OUTPUT": file_output}
 
     def _fetch_json(self, url, feedback, error_context):
         try:
@@ -378,7 +378,8 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
             ),
         )
         feedback.pushInfo(f"Successfully loaded layer: {layer_name}")
-        return vector_layer.id()
+        # The layer has the style of the service: no STYLE
+        return {self.OUTPUT: vector_layer.id()}
 
     def _save_to_file(
         self,
@@ -484,8 +485,6 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
         # QGIS registers the output when "Open output file after running
         # algorithm" is checked and loads it on the main thread afterwards
         will_load = context.willLoadLayerOnCompletion(dest_id)
-        if not (is_file_output or will_load):
-            return dest_id
 
         layer_name = self._build_layer_name(dataset, has_prefecture, pref_idx)
         # A .qml next to the output belongs to the whole file, so the tables of
@@ -505,13 +504,8 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
             details = context.layerToLoadOnCompletionDetails(dest_id)
             details.name = layer_name
             if qml_path:
-                details.setPostProcessor(
-                    _StylePostProcessor(qml_path, remove_after=not next_to_output)
-                )
-        elif qml_path and not next_to_output:
-            with contextlib.suppress(OSError):
-                os.remove(qml_path)
-        return dest_id
+                details.setPostProcessor(_StylePostProcessor(qml_path))
+        return {self.OUTPUT: dest_id, self.STYLE: qml_path}
 
     def _open_style_storing_output(self, dest_id):
         """The output layer if its format can store styles, as GeoPackage can."""
@@ -551,8 +545,9 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
             base, _ = os.path.splitext(output_path)
             qml_path = base + ".qml"
         else:
-            fd, qml_path = tempfile.mkstemp(suffix=".qml")
-            os.close(fd)
+            # Returned as STYLE, so kept: QGIS removes its Processing temporary
+            # folder when it exits
+            qml_path = QgsProcessingUtils.generateTempFilename(f"{dataset_key}.qml")
 
         # Use bundled QML if available
         bundled_qml = self._get_bundled_qml(dataset_key)
@@ -640,6 +635,11 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
                 "canvas or the extent of a layer, only the features intersecting "
                 "it are downloaded. If necessary, the data can be added as an "
                 "ArcGIS Feature Service layer instead."
+            ),
+            self.tr(
+                "The style is also saved as a QML file and returned as STYLE. "
+                "When you load OUTPUT yourself, as after processing.run(), "
+                "apply it with layer.loadNamedStyle(STYLE)."
             ),
         ]
         return "\n".join(paragraphs)

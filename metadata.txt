@@ -12,7 +12,7 @@ hasProcessingProvider=yes
 icon=imgs/icon.png
 
 author=geojagaimo
-email=salamanderezo@gmail.com
+email=iam@salamanderezo.me
 homepage=https://github.com/Geo-Jagaimo/qgis-plugin-moe-geoportal-loader
 tracker=https://github.com/Geo-Jagaimo/qgis-plugin-moe-geoportal-loader/issues
 repository=https://github.com/Geo-Jagaimo/qgis-plugin-moe-geoportal-loader

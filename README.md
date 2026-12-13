@@ -16,6 +16,7 @@
 - Load environmental datasets directly from MOE GeoPortal into QGIS.
 - Automatic file and style saving when selecting a dataset and output destination. The style is stored inside GeoPackage files, and as a `.qml` file next to other formats.
 - Optional extent to load, such as a rectangle drawn on the map canvas or the extent of a layer: only the features intersecting it are downloaded.
+- Optional filter on the attributes, written as the WHERE clause of an ArcGIS query such as `major1 = 7013`: the service selects the features, and only those are downloaded.
 - Optional loading as ArcGIS Feature Service layers.
 - Integrated into the QGIS Processing Toolbox.
 
@@ -29,6 +30,8 @@ processing.run(
     {"DATASET": "vg_50000", "PREFECTURE_CODE": "13", "OUTPUT": "TEMPORARY_OUTPUT"},
 )
 ```
+
+To load only some of the features, add a filter with `WHERE`, such as `"WHERE": "major1 = 7013"` for the コナラ－クリ群集 of the 1/50,000 vegetation maps. The fields differ between datasets.
 
 #### Vegetation Maps（10 datasets）
 

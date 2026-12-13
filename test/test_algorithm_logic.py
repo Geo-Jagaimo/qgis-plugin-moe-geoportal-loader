@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from html import unescape
 from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs, urlsplit
 
 from qgis.core import (
     Qgis,
@@ -21,6 +22,7 @@ from qgis.core import (
     QgsProcessingOutputNumber,
     QgsProcessingOutputString,
     QgsProcessingParameterExtent,
+    QgsProcessingParameterString,
     QgsProcessingUtils,
     QgsProject,
     QgsRectangle,
@@ -33,6 +35,7 @@ from qgis.testing import start_app
 
 from data_loader.algorithm import (
     EXTENT_EXAMPLE,
+    WHERE_EXAMPLE,
     MOELoaderAlgorithm,
     _StylePostProcessor,
 )
@@ -639,10 +642,11 @@ class TestExtentParameter(unittest.TestCase):
         }
         return self.alg.checkParameterValues(parameters, self.context)
 
-    def test_optional_extent_comes_right_before_the_output_crs(self):
+    def test_optional_extent_comes_before_the_filter_and_the_output_crs(self):
         names = [definition.name() for definition in self.alg.parameterDefinitions()]
         self.assertLess(names.index("PREFECTURE"), names.index("EXTENT"))
-        self.assertEqual(names[names.index("EXTENT") + 1], "CRS")
+        start = names.index("EXTENT")
+        self.assertEqual(names[start : start + 3], ["EXTENT", "WHERE", "CRS"])
 
         definition = self.alg.parameterDefinition("EXTENT")
         self.assertIsInstance(definition, QgsProcessingParameterExtent)
@@ -670,6 +674,78 @@ class TestExtentParameter(unittest.TestCase):
             with self.subTest(extent=extent):
                 ok, message = self._check(extent)
                 self.assertTrue(ok, message)
+
+
+class TestWhereParameter(_InitializedAlgorithmTestCase):
+    """The optional WHERE clause, a filter of the dialog and not an advanced
+    parameter."""
+
+    def test_is_an_optional_string(self):
+        definition = self.alg.parameterDefinition("WHERE")
+        self.assertIsInstance(definition, QgsProcessingParameterString)
+        self.assertTrue(definition.flags() & Qgis.ProcessingParameterFlag.Optional)
+        self.assertFalse(definition.flags() & Qgis.ProcessingParameterFlag.Advanced)
+
+    def test_help_gives_an_example(self):
+        self.assertIn(WHERE_EXAMPLE, self.alg.parameterDefinition("WHERE").help())
+
+    def test_blank_clause_loads_everything(self):
+        for value in (None, "", "  "):
+            with self.subTest(value=value):
+                self.assertIsNone(
+                    self.alg._where({"WHERE": value}, self.context), value
+                )
+        self.assertIsNone(self.alg._where({}, self.context))
+
+    def test_surrounding_spaces_are_removed(self):
+        where = self.alg._where({"WHERE": f"  {WHERE_EXAMPLE} "}, self.context)
+        self.assertEqual(where, WHERE_EXAMPLE)
+
+
+class TestCheckWhere(unittest.TestCase):
+    """The service checks the clause before the layer is opened."""
+
+    LAYER_URL = "https://example.com/FeatureServer/0"
+
+    def setUp(self):
+        self.alg = MOELoaderAlgorithm()
+        self.feedback = MagicMock()
+
+    @patch("data_loader.algorithm.get_json")
+    def test_counts_the_matching_features(self, mock_get_json):
+        mock_get_json.return_value = {"count": 1442}
+        self.alg._check_where(
+            self.LAYER_URL, "com_02 = 'コナラ－クリ群集'", self.feedback
+        )
+
+        url = mock_get_json.call_args.args[0]
+        parts = urlsplit(url)
+        self.assertEqual(parts.path, "/FeatureServer/0/query")
+        self.assertEqual(
+            parse_qs(parts.query),
+            {
+                "where": ["com_02 = 'コナラ－クリ群集'"],
+                "returnCountOnly": ["true"],
+                "f": ["json"],
+            },
+        )
+        self.assertIn("1442", self.feedback.pushInfo.call_args.args[0])
+
+    @patch("data_loader.algorithm.get_json")
+    def test_mistake_fails_with_the_reason_of_the_service(self, mock_get_json):
+        # As the service answers a field that does not exist
+        message = "フィールド名 'nofield' は存在しません。"
+        mock_get_json.return_value = {"error": {"code": 500, "message": message}}
+
+        with self.assertRaises(QgsProcessingException) as raised:
+            self.alg._check_where(self.LAYER_URL, "nofield = 1", self.feedback)
+        self.assertIn("nofield = 1", str(raised.exception))
+        self.assertIn(message, str(raised.exception))
+
+    @patch("data_loader.algorithm.get_json")
+    def test_no_clause_needs_no_request(self, mock_get_json):
+        self.alg._check_where(self.LAYER_URL, None, self.feedback)
+        mock_get_json.assert_not_called()
 
 
 class TestAlgorithmIdentity(unittest.TestCase):
@@ -889,6 +965,33 @@ class TestCreateArcgisVectorLayer(unittest.TestCase):
         )
 
     @patch("data_loader.algorithm.QgsVectorLayer")
+    def test_filters_the_layer(self, mock_layer_cls):
+        mock_layer_cls.return_value.isValid.return_value = True
+
+        for extent, uri in (
+            (None, "url='https://example.com/FeatureServer/0'"),
+            (
+                QgsRectangle(139.69, 35.65, 139.78, 35.72),
+                "url='https://example.com/FeatureServer/0' "
+                "bbox='139.69,35.65,139.78,35.72'",
+            ),
+        ):
+            with self.subTest(extent=extent):
+                self.alg._create_arcgis_vector_layer(
+                    "https://example.com/FeatureServer/0",
+                    "test_layer",
+                    self.feedback,
+                    extent=extent,
+                    where="com_02 = 'コナラ－クリ群集'",
+                )
+                # The rest of the URI is the clause, quotes included
+                mock_layer_cls.assert_called_with(
+                    f"{uri} sql=com_02 = 'コナラ－クリ群集'",
+                    "test_layer",
+                    "arcgisfeatureserver",
+                )
+
+    @patch("data_loader.algorithm.QgsVectorLayer")
     def test_raises_when_invalid(self, mock_layer_cls):
         mock_layer = MagicMock()
         mock_layer.isValid.return_value = False
@@ -942,6 +1045,8 @@ class _MockedServiceTestCase(unittest.TestCase):
                 return_value=list(self.source.getFeatures())
             ),
             _save_style_qml=MagicMock(return_value=None),
+            # Only _check_where requests it, the metadata being mocked above
+            _fetch_json=MagicMock(return_value={"count": 1}),
         )
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -1093,6 +1198,77 @@ class TestExtent(_MockedServiceTestCase):
         self._load_as_arcgis_layer({"EXTENT": self.IN_SOURCE_CRS})
 
         self.feedback.pushWarning.assert_called_once()
+
+
+class TestWhere(_MockedServiceTestCase):
+    """The service selects the features matching the WHERE clause."""
+
+    def _loads(self):
+        return (
+            (self._save_to_file, self.alg._open_feature_stream),
+            (self._load_as_arcgis_layer, self.alg._create_arcgis_vector_layer),
+        )
+
+    def test_clause_is_sent_to_the_service(self):
+        for load, request in self._loads():
+            with self.subTest(load=load.__name__):
+                load({"WHERE": WHERE_EXAMPLE, "OUTPUT": "TEMPORARY_OUTPUT"})
+                self.assertEqual(request.call_args.kwargs["where"], WHERE_EXAMPLE)
+        # Also when QGIS opens the layer for its fields before the download
+        for call in self.alg._create_arcgis_vector_layer.call_args_list:
+            self.assertEqual(call.kwargs["where"], WHERE_EXAMPLE)
+
+    def test_no_clause_loads_everything(self):
+        for load, request in self._loads():
+            with self.subTest(load=load.__name__):
+                load({"WHERE": "", "OUTPUT": "TEMPORARY_OUTPUT"})
+                self.assertIsNone(request.call_args.kwargs["where"])
+        self.alg._fetch_json.assert_not_called()
+        self.feedback.pushWarning.assert_not_called()
+
+    def test_mistake_fails_before_the_layer_is_opened(self):
+        self.alg._fetch_json.side_effect = QgsProcessingException(
+            "Failed to check the filter 'nofield = 1': 500 ..."
+        )
+        for load, _ in self._loads():
+            with self.subTest(load=load.__name__):
+                with self.assertRaises(QgsProcessingException):
+                    load({"WHERE": "nofield = 1", "OUTPUT": "TEMPORARY_OUTPUT"})
+        self.alg._create_arcgis_vector_layer.assert_not_called()
+        self.alg._open_feature_stream.assert_not_called()
+
+    def test_warns_when_no_feature_matches(self):
+        self.alg._open_feature_stream.return_value = []
+        self._save_to_file({"WHERE": WHERE_EXAMPLE, "OUTPUT": "TEMPORARY_OUTPUT"})
+
+        self.feedback.pushWarning.assert_called_once_with(
+            "No features match the filter."
+        )
+
+    def test_warns_when_the_arcgis_layer_has_no_matching_feature(self):
+        empty = QgsVectorLayer(f"Point?crs={self.SOURCE_CRS}", "empty", "memory")
+        self.alg._create_arcgis_vector_layer.return_value = empty
+        self._load_as_arcgis_layer(
+            {"WHERE": WHERE_EXAMPLE, "EXTENT": TestExtent.IN_SOURCE_CRS}
+        )
+
+        self.feedback.pushWarning.assert_called_once_with(
+            "No features in the extent match the filter."
+        )
+
+    def test_processing_passes_the_clause_on(self):
+        self.alg.processAlgorithm(
+            {
+                "DATASET": "anaguma",
+                "WHERE": WHERE_EXAMPLE,
+                "OUTPUT": "TEMPORARY_OUTPUT",
+            },
+            self.context,
+            self.feedback,
+        )
+        self.assertEqual(
+            self.alg._open_feature_stream.call_args.kwargs["where"], WHERE_EXAMPLE
+        )
 
 
 class TestFailures(_MockedServiceTestCase):

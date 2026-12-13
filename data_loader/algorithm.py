@@ -1,6 +1,7 @@
 import contextlib
 import os
 import re
+from urllib.parse import urlencode
 
 from qgis.core import (
     Qgis,
@@ -37,6 +38,8 @@ from .settings_prefecture import PREFECTURE_NAMES_EN, PREFECTURES
 
 # Read as xmin,xmax,ymin,ymax, in the CRS in brackets
 EXTENT_EXAMPLE = "139.6,139.8,35.6,35.8 [EPSG:4326]"
+# The コナラ－クリ群集 of the 1/50,000 vegetation maps
+WHERE_EXAMPLE = "major1 = 7013"
 
 
 def _dataset_list(per_prefecture_only=False):
@@ -76,6 +79,7 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
     PREFECTURE = "PREFECTURE"
     PREFECTURE_CODE = "PREFECTURE_CODE"
     EXTENT = "EXTENT"
+    WHERE = "WHERE"
     CRS = "CRS"
     ADD_AS_ARCGIS_LAYER = "ADD_AS_ARCGIS_LAYER"
     OUTPUT = "OUTPUT"
@@ -165,6 +169,21 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
                 "{example}. Without a CRS, the coordinates are taken to be in the "
                 "CRS of the project."
             ).format(example=EXTENT_EXAMPLE),
+        )
+
+        self._add_parameter(
+            QgsProcessingParameterString(
+                self.WHERE, self.tr("Filter (WHERE clause)"), optional=True
+            ),
+            self.tr(
+                "Only the features matching this condition are loaded, such as "
+                "{example} for one vegetation type of the 1/50,000 vegetation "
+                "maps. Write it as the WHERE clause of an ArcGIS query, not as a "
+                "QGIS expression: give the fields by their names, as in the saved "
+                "layers, not by the aliases of ArcGIS Feature Service layers, and "
+                "put text in single quotes. With an extent, the features must "
+                "match both. ArcGIS Feature Service layers keep it as their filter."
+            ).format(example=WHERE_EXAMPLE),
         )
 
         self._add_parameter(
@@ -409,19 +428,26 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
             layer_name = f"{prefecture_name}_{layer_name}"
         return layer_name
 
-    def _create_arcgis_vector_layer(self, layer_url, layer_name, feedback, extent=None):
+    def _create_arcgis_vector_layer(
+        self, layer_url, layer_name, feedback, extent=None, where=None
+    ):
         uri = f"url='{layer_url}'"
         if extent is not None:
             # QGIS then requests only the features whose bounding box
             # intersects the extent, which must be in the CRS of the service
             uri += f" bbox='{envelope(extent)}'"
+        if where is not None:
+            # QGIS sends it to the service with every query, and shows it as the
+            # filter of the layer. The rest of the URI is the clause, unquoted,
+            # so it comes last.
+            uri += f" sql={where}"
         vector_layer = QgsVectorLayer(uri, layer_name, "arcgisfeatureserver")
         if not vector_layer.isValid():
             raise QgsProcessingException(f"Failed to load layer (URL: {layer_url})")
         return vector_layer
 
     def _open_feature_stream(
-        self, layer_url, vector_layer, layer_meta, feedback, extent=None
+        self, layer_url, vector_layer, layer_meta, feedback, extent=None, where=None
     ):
         # Much faster than vector_layer.getFeatures(), which fetches 100 at a time
         return FeatureDownloader(
@@ -431,6 +457,7 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
             feedback,
             page_size=layer_meta.get("maxRecordCount"),
             extent=extent,
+            where=where,
         )
 
     def _service_crs(self, service_meta, layer_meta, feedback):
@@ -488,6 +515,35 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
         )
         return extent
 
+    def _where(self, parameters, context):
+        """The WHERE clause the features to load must match, None to load them all."""
+        return self.parameterAsString(parameters, self.WHERE, context).strip() or None
+
+    def _check_where(self, layer_url, where, feedback):
+        """Has the service check the clause before the layer is opened: QGIS
+        would open it as invalid, or from QGIS 4.4 on as valid but without
+        features, and the download would retry it in vain."""
+        if where is None:
+            return
+        query = urlencode({"where": where, "returnCountOnly": "true", "f": "json"})
+        # The service explains a mistake, such as a field that does not exist
+        data = self._fetch_json(
+            f"{layer_url}/query?{query}",
+            feedback,
+            f"Failed to check the filter {where!r}",
+        )
+        feedback.pushInfo(f"{data.get('count')} features match the filter: {where}")
+
+    def _warn_if_empty(self, count, extent, where, feedback):
+        if count:
+            return
+        if extent is not None and where is not None:
+            feedback.pushWarning("No features in the extent match the filter.")
+        elif extent is not None:
+            feedback.pushWarning("No features intersect the extent.")
+        elif where is not None:
+            feedback.pushWarning("No features match the filter.")
+
     def _extract_output_path(self, dest_id):
         dest_str = dest_id or ""
         output_path = dest_str.split("|", 1)[0] if "|" in dest_str else dest_str
@@ -507,14 +563,15 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
         )
         service_crs = self._service_crs(service_meta, layer_meta, feedback)
         extent = self._download_extent(parameters, context, service_crs, feedback)
+        where = self._where(parameters, context)
+        self._check_where(layer_url, where, feedback)
         layer_name = self._build_layer_name(dataset, has_prefecture, pref_idx)
         vector_layer = self._create_arcgis_vector_layer(
-            layer_url, layer_name, feedback, extent=extent
+            layer_url, layer_name, feedback, extent=extent, where=where
         )
 
         self._set_vector_layer_crs(vector_layer, service_crs, feedback)
-        if extent is not None and vector_layer.featureCount() == 0:
-            feedback.pushWarning("No features intersect the extent.")
+        self._warn_if_empty(vector_layer.featureCount(), extent, where, feedback)
 
         param_crs = self.parameterAsCrs(parameters, self.CRS, context)
         if param_crs.isValid() and param_crs != vector_layer.crs():
@@ -556,10 +613,12 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
         )
         service_crs = self._service_crs(service_meta, layer_meta, feedback)
         extent = self._download_extent(parameters, context, service_crs, feedback)
+        where = self._where(parameters, context)
+        self._check_where(layer_url, where, feedback)
         # QGIS requests the IDs of all the features when it opens the layer:
-        # limit that to the extent as well
+        # limit that to the extent and the filter as well
         vector_layer = self._create_arcgis_vector_layer(
-            layer_url, "temp", feedback, extent=extent
+            layer_url, "temp", feedback, extent=extent, where=where
         )
 
         self._set_vector_layer_crs(vector_layer, service_crs, feedback)
@@ -606,11 +665,10 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
         )
 
         features = self._open_feature_stream(
-            layer_url, vector_layer, layer_meta, feedback, extent=extent
+            layer_url, vector_layer, layer_meta, feedback, extent=extent, where=where
         )
         total = len(features)
-        if extent is not None and total == 0:
-            feedback.pushWarning("No features intersect the extent.")
+        self._warn_if_empty(total, extent, where, feedback)
         feedback.pushInfo(f"Writing {total} features to output...")
 
         processed = 0
@@ -800,6 +858,11 @@ class MOELoaderAlgorithm(QgsProcessingAlgorithm):
                 "it are downloaded. If necessary, the data can be added as an "
                 "ArcGIS Feature Service layer instead."
             ),
+            self.tr(
+                "To load only some of the features, write a condition on their "
+                "attributes as the filter, such as {example}. The service "
+                "selects them, so a filter on a large dataset also saves time."
+            ).format(example=WHERE_EXAMPLE),
             self.tr(
                 "The style is also saved as a QML file and returned as STYLE. "
                 "When you load OUTPUT yourself, as after processing.run(), "

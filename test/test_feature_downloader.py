@@ -1,3 +1,4 @@
+import re
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -21,15 +22,19 @@ EPOCH_MS = 1700000000000
 class FakeService:
     """Answers FeatureDownloader queries the way an ArcGIS feature layer does."""
 
-    def __init__(self, object_ids, transfer_limit=None, positions=None):
+    def __init__(self, object_ids, transfer_limit=None, positions=None, clauses=None):
         self.object_ids = object_ids
         self.transfer_limit = transfer_limit
         # Where each feature is; by default on a diagonal
         self.positions = positions or {i: (float(i), i + 0.5) for i in object_ids}
+        # The IDs of the features matching each WHERE clause the test uses
+        self.clauses = clauses or {}
         self.queries = []
         self.where_clauses = []
 
-    def _matches(self, object_id, params):
+    def _matches(self, object_id, params, clause=None):
+        if clause is not None and object_id not in self.clauses[clause]:
+            return False
         if "geometry" not in params:
             return True
         xmin, ymin, xmax, ymax = (float(v) for v in params["geometry"].split(","))
@@ -39,15 +44,19 @@ class FakeService:
     def __call__(self, url, params, feedback):
         self.queries.append(params)
         if params.get("returnIdsOnly") == "true":
-            ids = [i for i in self.object_ids if self._matches(i, params)]
+            clause = None if params["where"] == "1=1" else params["where"]
+            ids = [i for i in self.object_ids if self._matches(i, params, clause)]
             return {"objectIdFieldName": "oid", "objectIds": ids}
 
         self.where_clauses.append(params["where"])
-        low, high = (int(part.split("=")[1]) for part in params["where"].split(" AND "))
+        # "(clause) AND oid>=low AND oid<=high", or only the range
+        match = re.fullmatch(r"\((.+)\) AND (oid.+)", params["where"])
+        clause, id_range = match.groups() if match else (None, params["where"])
+        low, high = (int(part.split("=")[1]) for part in id_range.split(" AND "))
         ids = [
             i
             for i in sorted(self.object_ids)
-            if low <= i <= high and self._matches(i, params)
+            if low <= i <= high and self._matches(i, params, clause)
         ]
         features = [
             {
@@ -72,7 +81,7 @@ class TestFeatureDownloader(unittest.TestCase):
         self.feedback = MagicMock()
         self.feedback.isCanceled.return_value = False
 
-    def _download(self, service, page_size=2, extent=None):
+    def _download(self, service, page_size=2, extent=None, where=None):
         with patch.object(feature_downloader, "_get_json", side_effect=service):
             downloader = FeatureDownloader(
                 LAYER_URL,
@@ -81,6 +90,7 @@ class TestFeatureDownloader(unittest.TestCase):
                 self.feedback,
                 page_size=page_size,
                 extent=extent,
+                where=where,
             )
             return downloader, list(downloader)
 
@@ -141,6 +151,43 @@ class TestFeatureDownloader(unittest.TestCase):
         self.assertEqual([f["oid"] for f in features], [1, 2, 3])
         for params in service.queries:
             self.assertNotIn("geometry", params)
+
+    def test_downloads_only_the_features_matching_the_filter(self):
+        # The page of 2 and 4 also spans 3, which does not match
+        clause = "kind = 'a' OR kind = 'b'"
+        service = FakeService([1, 2, 3, 4, 5], clauses={clause: {2, 4}})
+        downloader, features = self._download(service, where=clause)
+
+        self.assertEqual(len(downloader), 2)
+        self.assertEqual([f["oid"] for f in features], [2, 4])
+        self.assertEqual(service.queries[0]["where"], clause)
+        # In brackets, or the OR would also match the b outside the range
+        self.assertEqual(
+            service.where_clauses, ["(kind = 'a' OR kind = 'b') AND oid>=2 AND oid<=4"]
+        )
+
+    def test_features_must_match_both_the_filter_and_the_extent(self):
+        inside, outside = (5.0, 5.0), (0.0, 0.0)
+        positions = {1: inside, 2: inside, 3: outside}
+        service = FakeService(
+            [1, 2, 3], positions=positions, clauses={"kind = 'a'": {2, 3}}
+        )
+        _, features = self._download(
+            service, extent=QgsRectangle(4, 4, 6, 6), where="kind = 'a'"
+        )
+
+        self.assertEqual([f["oid"] for f in features], [2])
+        for params in service.queries:
+            self.assertIn("kind = 'a'", params["where"])
+            self.assertEqual(params["geometry"], "4.0,4.0,6.0,6.0")
+
+    def test_empty_filter_downloads_every_feature(self):
+        service = FakeService([1, 2])
+        _, features = self._download(service, where="")
+
+        self.assertEqual([f["oid"] for f in features], [1, 2])
+        self.assertEqual(service.queries[0]["where"], "1=1")
+        self.assertEqual(service.where_clauses, ["oid>=1 AND oid<=2"])
 
     def test_envelope_keeps_every_digit(self):
         extent = QgsRectangle(139.123456789, -0.5, 15550219.75, 35.987654321)

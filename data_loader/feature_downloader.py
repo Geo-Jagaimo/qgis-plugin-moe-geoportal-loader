@@ -102,10 +102,18 @@ def _query(layer_url: str, params: dict, feedback) -> dict:
 
 class FeatureDownloader:
     """Iterates over the features of an ArcGIS feature service layer in object ID
-    order: all of them, or those intersecting an extent in the CRS of the layer."""
+    order: all of them, or those intersecting an extent in the CRS of the layer
+    and matching a WHERE clause of the service."""
 
     def __init__(
-        self, layer_url, fields, wkb_type, feedback, page_size=None, extent=None
+        self,
+        layer_url,
+        fields,
+        wkb_type,
+        feedback,
+        page_size=None,
+        extent=None,
+        where=None,
     ):
         if not layer_url.startswith(("https://", "http://")):
             raise ValueError(f"Unsupported URL scheme: {layer_url}")
@@ -133,11 +141,12 @@ class FeatureDownloader:
             if extent is not None
             else {}
         )
+        self.where = where or None
 
         ids = _query(
             layer_url,
             {
-                "where": "1=1",
+                "where": self.where or "1=1",
                 "returnIdsOnly": "true",
                 "f": "json",
                 **self.spatial_filter,
@@ -173,13 +182,19 @@ class FeatureDownloader:
                 yield from self._convert(features, geometry_type)
 
     def _fetch(self, object_ids):
-        # object_ids is a sorted run of the IDs matching the spatial filter, so
-        # this range matches exactly them when the filter applies to it too
+        # object_ids is a sorted run of the IDs matching the filters, so this
+        # range matches exactly them when the filters apply to it too
+        id_range = (
+            f"{self.oid_field}>={object_ids[0]} AND {self.oid_field}<={object_ids[-1]}"
+        )
         page = _query(
             self.layer_url,
             {
                 "f": "json",
-                "where": f"{self.oid_field}>={object_ids[0]} AND {self.oid_field}<={object_ids[-1]}",
+                # In brackets, so an OR in the clause does not escape the range
+                "where": id_range
+                if self.where is None
+                else f"({self.where}) AND {id_range}",
                 **self.spatial_filter,
                 "outFields": "*",
                 "returnGeometry": "true",
